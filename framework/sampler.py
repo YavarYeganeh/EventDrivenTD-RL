@@ -1,18 +1,25 @@
+"""
+Experience samplers for event-driven TD learning.
 
+Online (shared-memory replay buffers, one per scenario/worker):
+    segment_experiences   -> event groups inside a time segment [t, t+h]  (paper Eq. 12 mean, Eq. 14 duration-weighted)
+    latest_experiences    -> event groups nested in the span of the latest parent event (paper Eq. 13 duration weights)
+
+Offline (metadata dictionaries produced by ``collect_offline.py``):
+    sample_exp_offline_events -> a parent event and the events nested in its span (event-level TD aggregation)
+    sample_exp_offline        -> one transition per parent with the mean event reward of its group (action-level)
+
+All samplers read state-action tensors from memory-mapped ``.bin`` files and return CPU tensors.
+"""
 
 import random
+
 import numpy as np
 import torch
 
 from framework.encoder import d_s_a, extract_s_1_started
 
 
-
-""" Offline """
-
-
-# for offline agents
-# using memory-mapped files to load data (to compensate for the large size of the data that can not be loaded into memory) with only using meta_data
 def sample_exp_offline(meta_data, aggregate, len_exps, num_sampled_seeds, gamma, resample=20, avg_reward=False, add_s_a_0_all=False):
 
     """ 
@@ -48,8 +55,8 @@ def sample_exp_offline(meta_data, aggregate, len_exps, num_sampled_seeds, gamma,
             s0 = torch.from_numpy(s0)
             s1 = torch.from_numpy(s1)
 
-            s0_sizes.append(s0.shape[0])  # number of selected lots in the experience
-            s1_sizes.append(s1.shape[0])  # number of proposed lots in the experience
+            s0_sizes.append(s0.shape[0])  # number of selected candidates in the experience
+            s1_sizes.append(s1.shape[0])  # number of proposed candidates in the experience
 
             s_a_0_b.append(s0.view(-1, d_s_a))
             s_a_1_b.append(s1.view(-1, d_s_a))
@@ -156,8 +163,8 @@ def sample_exp_offline_events(meta_data, aggregate, len_exps, num_sampled_seeds,
             
             r_event, r_elements = aggregate(exp, for_offline=True)
 
-            s0_size = s0.shape[0]  # number of selected lots in the experience
-            s1_size = s1.shape[0]  # number of proposed lots in the experience
+            s0_size = s0.shape[0]  # number of selected candidates in the experience
+            s1_size = s1.shape[0]  # number of proposed candidates in the experience
 
             if add_s_a_0_all:
 
@@ -190,8 +197,36 @@ def sample_exp_offline_events(meta_data, aggregate, len_exps, num_sampled_seeds,
         return s_a_0_b, s_a_1_b, r_b, r_elements_b, group_sizes, s0_sizes, s1_sizes, gammas    
 
 
+    
+
+
+        
+
+
+            
+            
+            
+
+
+    
+
+
+        
+
+
+            
+            
+            
+
+
+            
+
+
+        
+
 
 """ Online """
+
 
 def segment_experiences(
     rb,
@@ -203,6 +238,7 @@ def segment_experiences(
     gamma=0.99,
     latest=True,
     with_candidate_info=False,
+    with_agg_weights=False,
 ):
 
     """ 
@@ -225,6 +261,9 @@ def segment_experiences(
     log_prob_all = [] if with_candidate_info else None
     s_a_0_cands_all = [] if with_candidate_info else None
 
+    # optional duration weights (Eq. 14); None keeps the plain group mean (Eq. 12)
+    agg_w_all = [] if with_agg_weights else None
+
     for seed in scenario_list:  # seed is scenario id
 
         # segment sample
@@ -246,6 +285,17 @@ def segment_experiences(
 
         exp_ids = nested_ids + started_ids
         group_sizes.append(len(exp_ids))
+
+        if with_agg_weights:
+            # Eq. 14: duration of each event inside the segment, Delta_e = min(out_time, t+h) - queue_time.
+            # Nested events finish inside the segment (out_time - queue_time); started-only events use the
+            # segment end (t+h) - queue_time. Floored at 1e-6 as in the Eq. 13 sampler and normalized per
+            # scenario segment, so an all-zero group becomes uniform.
+            epsilon = 1e-6
+            raw_w = [max(float(rb[seed][gid]["out_time"]) - float(rb[seed][gid]["queue_time"]), epsilon) for gid in nested_ids]
+            raw_w += [max(float(seg_end_time) - float(rb[seed][gid]["queue_time"]), epsilon) for gid in started_ids]
+            raw_w = torch.tensor(raw_w, dtype=torch.float32).view(-1, 1)
+            agg_w_all.append(raw_w / raw_w.sum())
 
         # -----------------------------------------------------
         # 1. Process nested experiences
@@ -355,7 +405,7 @@ def segment_experiences(
         log_prob_all = None
         s0_all_sizes = None
 
-    return (
+    out = (
         s_a_0_all,
         log_prob_all,
         s_a_0_cands_all,
@@ -370,237 +420,10 @@ def segment_experiences(
         weights_all,
     )
 
+    if with_agg_weights:
+        return out + (torch.cat(agg_w_all, dim=0),)  # (N, 1) duration weights, summing to 1 per scenario group
 
-def segment_experiences_wo_s_a_all_pob(rb, segment_reward, s_a_dim=d_s_a, scenario_list=None, num_sampled_scenarios=None, length=480, gamma=0.99, latest=True):
-
-    """ 
-    Segment of experiences
-    with latest option (if False would sample to replay)
-    .
-    """
-    
-    group_sizes = []
-    s0_sizes = []
-    s1_sizes = []
-
-    if not scenario_list:  # random sample scenarios
-        scenario_list = random.sample(list(rb.keys()), num_sampled_scenarios)
-
-    s_a_0_all, s_a_1_all, r_e_all, r_g_all, r_elements_all = [], [], [], [], []
-
-    for seed in scenario_list:  # seed is scenario id
-
-        # segment sample
-        seg_start_time, seg_start_pos, seg_end_time, seg_end_pos, seg_r, seg_r_elements = sample_segment(rb[seed], segment_reward, length, latest=latest)
-
-        # extract s_1_started from parent
-        s_a_1_parent_path = rb[seed][seg_end_pos]["s_a_1"]
-        s_a_1_parent_dtype = rb[seed][seg_end_pos]['dtype']
-        s_a_1_parent = np.fromfile(s_a_1_parent_path, dtype=s_a_1_parent_dtype).reshape(-1, s_a_dim)
-        s_a_1_parent = torch.from_numpy(s_a_1_parent)
-        s_1_started = extract_s_1_started(s_a_1_parent)
-
-        # experience IDs
-        nested_ids =  segment_nested(rb[seed], seg_start_time, seg_end_time)
-        started_ids = segment_started(rb[seed], seg_start_time, seg_end_time) 
-
-        exp_ids = nested_ids + started_ids
-        group_sizes.append(len(exp_ids))
-
-        # -----------------------------------------------------
-        # 1. Process nested experiences
-        # -----------------------------------------------------
-        for gid in nested_ids:
-        
-            exp = rb[seed][gid]
-            s0 = np.fromfile(exp["s_a_0"], dtype=exp['dtype']).reshape(-1, s_a_dim)
-            s1 = np.fromfile(exp["s_a_1"], dtype=exp['dtype']).reshape(-1, s_a_dim)
-            s0 = torch.from_numpy(s0)
-            s1 = torch.from_numpy(s1)
-
-            r_event = exp["r_event"]
-            r_elements_event = exp["r_elements"][:3]
-            r_elements_event = torch.as_tensor(r_elements_event, dtype=torch.float32).view(1, -1)
-
-            s0_size = s0.shape[0]
-            s1_size = s1.shape[0]
-
-            s_a_0_all.append(s0.view(-1, s_a_dim))
-            s_a_1_all.append(s1.view(-1, s_a_dim))
-            r_e_all.append(torch.tensor(r_event, dtype=torch.float32).view(1,1))
-            r_g_all.append(seg_r.view(1,1))
-            r_elements_all.append(torch.cat([r_elements_event, seg_r_elements], dim=1))
-
-            s0_sizes.append(s0_size)
-            s1_sizes.append(s1_size)
-
-        # -----------------------------------------------------
-        # 2. Process started-but-unfinished experiences
-        # -----------------------------------------------------
-        for gid in started_ids:
-
-            exp = rb[seed][gid]
-            s0 = np.fromfile(exp["s_a_0"], dtype=exp['dtype']).reshape(-1, s_a_dim)
-            s0 = torch.from_numpy(s0)
-            s1 = s_1_started  # override with parent s_1_started
-
-            r_event = exp["r_event"]
-            r_elements_event = exp["r_elements"][:3]
-            r_elements_event = torch.as_tensor(r_elements_event, dtype=torch.float32).view(1, -1)
-
-            s0_size = s0.shape[0]
-            s1_size = s1.shape[0]
-
-            s_a_0_all.append(s0.view(-1, s_a_dim))
-            s_a_1_all.append(s1.view(-1, s_a_dim))
-            r_e_all.append(torch.tensor(r_event, dtype=torch.float32).view(1,1))
-            r_g_all.append(seg_r.view(1,1))
-            r_elements_all.append(torch.cat([r_elements_event, seg_r_elements], dim=1))
-
-            s0_sizes.append(s0_size)
-            s1_sizes.append(s1_size)
-
-
-    # ---------------------------------------------------------
-    # Final concatenation
-    # ---------------------------------------------------------
-    s_a_0_all = torch.cat(s_a_0_all, dim=0)
-    s_a_1_all = torch.cat(s_a_1_all, dim=0)
-    r_e_all = torch.cat(r_e_all, dim=0)
-    r_g_all = torch.cat(r_g_all, dim=0)
-    r_elements_all = torch.cat(r_elements_all, dim=0)
-    weights_all = torch.full_like(r_g_all, gamma)  
-
-    return (
-        s_a_0_all, 
-        s_a_1_all, 
-        r_e_all,
-        r_g_all,
-        r_elements_all, 
-        group_sizes, 
-        s0_sizes, 
-        s1_sizes,
-        weights_all   
-    )
-
-
-def segment_experiences_w_replay(rb, segment_reward, s_a_dim=d_s_a, scenario_list=None, num_sampled_scenarios=None, length=480, gamma=0.99, replay=1):
-
-    """ 
-    Segment of experiences
-    .
-    """
-    
-    group_sizes = []
-    s0_sizes = []
-    s1_sizes = []
-
-    if not scenario_list:  # random sample scenarios
-        scenario_list = random.sample(list(rb.keys()), num_sampled_scenarios)
-
-    s_a_0_all, s_a_1_all, r_e_all, r_g_all, r_elements_all = [], [], [], [], []
-
-    for seed in scenario_list:  # seed is scenario id
-
-        for i in range(replay):
-            
-            if i==0:
-                latest = True
-            else:
-                latest = False
-            
-            # segment sample
-            seg_start_time, seg_start_pos, seg_end_time, seg_end_pos, seg_r, seg_r_elements = sample_segment(rb[seed], segment_reward, length, latest=latest)
-
-            # extract s_1_started from parent
-            s_a_1_parent_path = rb[seed][seg_end_pos]["s_a_1"]
-            s_a_1_parent_dtype = rb[seed][seg_end_pos]['dtype']
-            s_a_1_parent = np.fromfile(s_a_1_parent_path, dtype=s_a_1_parent_dtype).reshape(-1, s_a_dim)
-            s_a_1_parent = torch.from_numpy(s_a_1_parent)
-            s_1_started = extract_s_1_started(s_a_1_parent)
-
-            # experience IDs
-            nested_ids =  segment_nested(rb[seed], seg_start_time, seg_end_time)
-            started_ids = segment_started(rb[seed], seg_start_time, seg_end_time) 
-
-            exp_ids = nested_ids + started_ids
-            group_sizes.append(len(exp_ids))
-
-            # -----------------------------------------------------
-            # 1. Process nested experiences
-            # -----------------------------------------------------
-            for gid in nested_ids:
-            
-                exp = rb[seed][gid]
-                s0 = np.fromfile(exp["s_a_0"], dtype=exp['dtype']).reshape(-1, s_a_dim)
-                s1 = np.fromfile(exp["s_a_1"], dtype=exp['dtype']).reshape(-1, s_a_dim)
-                s0 = torch.from_numpy(s0)
-                s1 = torch.from_numpy(s1)
-
-                r_event = exp["r_event"]
-                r_elements_event = exp["r_elements"][:3]
-                r_elements_event = torch.as_tensor(r_elements_event, dtype=torch.float32).view(1, -1)
-
-                s0_size = s0.shape[0]
-                s1_size = s1.shape[0]
-
-                s_a_0_all.append(s0.view(-1, s_a_dim))
-                s_a_1_all.append(s1.view(-1, s_a_dim))
-                r_e_all.append(torch.tensor(r_event, dtype=torch.float32).view(1,1))
-                r_g_all.append(seg_r.view(1,1))
-                r_elements_all.append(torch.cat([r_elements_event, seg_r_elements], dim=1))
-
-                s0_sizes.append(s0_size)
-                s1_sizes.append(s1_size)
-
-            # -----------------------------------------------------
-            # 2. Process started-but-unfinished experiences
-            # -----------------------------------------------------
-            for gid in started_ids:
-
-                exp = rb[seed][gid]
-                s0 = np.fromfile(exp["s_a_0"], dtype=exp['dtype']).reshape(-1, s_a_dim)
-                s0 = torch.from_numpy(s0)
-                s1 = s_1_started  # override with parent s_1_started
-
-                r_event = exp["r_event"]
-                r_elements_event = exp["r_elements"][:3]
-                r_elements_event = torch.as_tensor(r_elements_event, dtype=torch.float32).view(1, -1)
-
-                s0_size = s0.shape[0]
-                s1_size = s1.shape[0]
-
-                s_a_0_all.append(s0.view(-1, s_a_dim))
-                s_a_1_all.append(s1.view(-1, s_a_dim))
-                r_e_all.append(torch.tensor(r_event, dtype=torch.float32).view(1,1))
-                r_g_all.append(seg_r.view(1,1))
-                r_elements_all.append(torch.cat([r_elements_event, seg_r_elements], dim=1))
-
-                s0_sizes.append(s0_size)
-                s1_sizes.append(s1_size)
-
-
-    # ---------------------------------------------------------
-    # Final concatenation
-    # ---------------------------------------------------------
-    s_a_0_all = torch.cat(s_a_0_all, dim=0)
-    s_a_1_all = torch.cat(s_a_1_all, dim=0)
-    r_e_all = torch.cat(r_e_all, dim=0)
-    r_g_all = torch.cat(r_g_all, dim=0)
-    r_elements_all = torch.cat(r_elements_all, dim=0)
-    weights_all = torch.full_like(r_g_all, gamma)  
-
-    return (
-        s_a_0_all, 
-        s_a_1_all, 
-        r_e_all,
-        r_g_all,
-        r_elements_all, 
-        group_sizes, 
-        s0_sizes, 
-        s1_sizes,
-        weights_all   
-    )
+    return out
 
 
 def sample_segment(rb, segment_reward, length=480, latest=True, max_trials=10000): 
@@ -647,49 +470,7 @@ def sample_segment(rb, segment_reward, length=480, latest=True, max_trials=10000
             if len(length_mask) > 0:
                 break
         
-        if i== max_trials-1: raise RuntimeError("Could not find valid segment after sampling end candidates.")
-
-    # latest queue_time among those candidates # queue is correlated to actions
-    seg_start_time = rb["queue_time"][length_mask].max()
-
-    # index of that start
-    seg_start_ind = length_mask[
-        np.argmax(rb["queue_time"][length_mask])
-    ]
-
-    seg_r, seg_r_elements = segment_reward(rb, seg_start_ind, seg_end_ind)
-
-    return seg_start_time, seg_start_ind, seg_end_time, seg_end_ind, seg_r, seg_r_elements
-
-
-def latest_segment(rb, segment_reward, length=480): 
-    
-    """
-    
-    Final latest segment of valid based on with at least provided length in rb[seed] moving backward
-
-    returns: seg_start, seg_end, seg_r
-    
-    Find the last valid position in rb[seed] moving backward (incl. negative indexing).
-    
-    Conditions:
-    - Must be active
-    - Must be completed (to have all information registered.) 
-    """
-
-    active_mask = rb["active"]
-    completed_mask = rb["Completed"]  # since completed mask register all information
-
-    indices = np.where(active_mask & completed_mask)[0]
-
-    # latest time among active completed experiences
-    seg_end_ind = indices[np.argmax(rb["out_time"][indices])]
-    seg_end_time = rb["out_time"][seg_end_ind]
-
-    # experiences that start at least `length` after seg_end
-    meets_length = (seg_end_time - rb["queue_time"]) >= length
-
-    length_mask = np.where(meets_length & active_mask & completed_mask)[0]
+        else: raise RuntimeError("Could not find valid segment after sampling end candidates.")
 
     # latest queue_time among those candidates # queue is correlated to actions
     seg_start_time = rb["queue_time"][length_mask].max()
@@ -771,7 +552,7 @@ def latest_experiences(rb, cmd, s_a_dim=d_s_a, scenario_list=None, num_sampled_s
         # parent position
         position = find_last_valid(seed, cmd, rb, threshold)
 
-        # reward of the system
+        # system-level reward of the parent
         r_system = rb[seed][position]["r_system"]
         r_elements_system = rb[seed][position]["r_elements"][-3:]
         r_elements_system = torch.as_tensor(r_elements_system, dtype=torch.float32).view(1, -1)
@@ -1001,7 +782,7 @@ def find_last_valid(seed, cmd, rb, threshold=None, max_steps=10000):
       then relax the threshold condition.
     """
 
-    initial_position = position = int(cmd[seed]["position"] - 1)
+    initial_position = position = int(np.asarray(cmd[seed]["position"]).reshape(-1)[0]) - 1
     steps = 0
     strict = threshold is not None
 
@@ -1029,100 +810,3 @@ def find_last_valid(seed, cmd, rb, threshold=None, max_steps=10000):
         if strict and steps >= max_steps:
             position = initial_position  # reset position
             strict = False
-
-
-def latest_experiences_w_find_last_valid(rb, cmd, s_a_dim=d_s_a, scenario_list=None, num_sampled_scenarios=None, threshold=None):
-
-    # this version also handles started but not finished nested experiences by using s_1_started extracted from the parent experience
-    
-    group_sizes = []
-    s0_sizes = []
-    s1_sizes = []
-
-    if not scenario_list: # if the list of scenarios not provided randomly select num_sampled_scenarios
-        scenario_list = random.sample(list(rb.keys()), num_sampled_scenarios)
-
-    s_a_0_all, s_a_1_all, r_all, r_elements_all = [], [], [], []
-
-    for seed in scenario_list: # seed here is the scenario id
-
-        # parent position
-        position = find_last_valid(seed, cmd, rb, threshold)
-
-        # reward of the system
-        r_system = rb[seed][position]["r_system"]
-        r_elements_system = rb[seed][position]["r_elements"][-3:] # the last three elements are system that we also use for the child events
-        # ensure torch 2D tensor for concat along dim=1
-        r_elements_system = torch.as_tensor(r_elements_system, dtype=torch.float32).view(1, -1)
-        
-        # Extracting s_1_started from parent experience
-        s_a_1_parent_path = rb[seed][position]["s_a_1"]
-        s_a_1_parent_dtype = rb[seed][position]['dtype']
-        s_a_1_parent = np.fromfile(s_a_1_parent_path, dtype=s_a_1_parent_dtype).reshape(-1, s_a_dim)
-        s_a_1_parent = torch.from_numpy(s_a_1_parent)
-        s_1_started = extract_s_1_started(s_a_1_parent)
-
-        # extract nested experiences including the parent 
-        nested_ids = list(set([position] + nested_experiences(position, rb[seed]))) # or nested_experiences(position, rb[seed])  # nested func also return the parent experience 
-
-        # extract started but not finished experiences within the parent experience time window
-        started_ids = started_experiences(position, rb[seed])
-
-        group_sizes += [len(nested_ids) + len(started_ids)]
-
-        # process nested experiences first
-        for gid in nested_ids:
-        
-            exp = rb[seed][gid]
-            # Load the state-action pairs from memory-mapped files
-            s0 = np.fromfile(exp["s_a_0"], dtype=exp['dtype']).reshape(-1, s_a_dim)  # reshape to (batch_size, s_a_dim)
-            s1 = np.fromfile(exp["s_a_1"], dtype=exp['dtype']).reshape(-1, s_a_dim)
-            s0 = torch.from_numpy(s0)
-            s1 = torch.from_numpy(s1)
-            
-            r_event = exp["r_event"]
-
-            r_elements_event = exp["r_elements"][:3] # the first three elements are related to the event 
-            # ensure torch 2D tensor for concat along dim=1
-            r_elements_event = torch.as_tensor(r_elements_event, dtype=torch.float32).view(1, -1)
-
-            s0_size = s0.shape[0]  # number of selected lots in the experience
-            s1_size = s1.shape[0]  # number of proposed lots in the experience
-            s_a_0_all.append(s0.view(-1,s_a_dim))
-            s_a_1_all.append(s1.view(-1,s_a_dim))
-            r_all.append(torch.tensor(r_event + r_system, dtype=torch.float32).view(1,1)) # r_system is related to the parent experience and r_event is related to the nested experience, loss calculation should be separate for each seed #     loss = ((q_value-target).mean()-r_event_system)**2  # shape: (-1,s_a_dim or 1)
-            r_elements_all.append(torch.cat([r_elements_event, r_elements_system], dim=1))
-            s0_sizes.append(s0_size)
-            s1_sizes.append(s1_size)  
-
-        # process started experiences next
-        for gid in started_ids:
-    
-            exp = rb[seed][gid]
-            # Load the state-action pairs from memory-mapped files
-            s0 = np.fromfile(exp["s_a_0"], dtype=exp['dtype']).reshape(-1, s_a_dim)  # reshape to (batch_size, s_a_dim)
-            s0 = torch.from_numpy(s0)
-            s1 = s_1_started # use s_1_started, extracted from the parent experience 
-            
-            r_event = exp["r_event"]
-
-            r_elements_event = exp["r_elements"][:3] # the first three elements are related to the event 
-            # ensure torch 2D tensor for concat along dim=1
-            r_elements_event = torch.as_tensor(r_elements_event, dtype=torch.float32).view(1, -1)
-
-            s0_size = s0.shape[0]  # number of selected lots in the experience
-            s1_size = s1.shape[0]  # number of proposed lots in the experience
-            s_a_0_all.append(s0.view(-1,s_a_dim))
-            s_a_1_all.append(s1.view(-1,s_a_dim))
-            r_all.append(torch.tensor(r_event + r_system, dtype=torch.float32).view(1,1)) # r_system is related to the parent experience and r_event is related to the nested experience, loss calculation should be separate for each seed #     loss = ((q_value-target).mean()-r_event_system)**2  # shape: (-1,s_a_dim or 1)
-            r_elements_all.append(torch.cat([r_elements_event, r_elements_system], dim=1))
-            s0_sizes.append(s0_size)
-            s1_sizes.append(s1_size)
-
-    s_a_0_all = torch.cat(s_a_0_all, dim=0)
-    s_a_1_all = torch.cat(s_a_1_all, dim=0)
-    r_all = torch.cat(r_all, dim=0)
-    r_elements_all = torch.cat(r_elements_all, dim=0)
-
-    return s_a_0_all, s_a_1_all, r_all, r_elements_all, group_sizes, s0_sizes, s1_sizes
-

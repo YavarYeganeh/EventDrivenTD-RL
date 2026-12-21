@@ -5,6 +5,7 @@ from sklearn.metrics import mean_absolute_percentage_error
 
 
 from framework.agent import instantiate_agent
+from framework.weighted_aggregation import group_mean  # Eq. 12 (mean) or Eq. 13 (duration-weighted)
 from framework.utils import sa_batchable
 from framework.encoder import d_s_a
 
@@ -100,7 +101,7 @@ class Algorithm:
             print(f"[Iter {it}] avg loss over last {self.args.valid_interval} iters: {avg_loss:.4f}")
 
 
-    def train_step(self, data, it):
+    def train_step(self, data, it, agg_weights=None):  # agg_weights: per-event duration weights (Eq. 13); None = mean (Eq. 12)
 
         args = self.args
         device = self.device
@@ -123,7 +124,7 @@ class Algorithm:
         with torch.no_grad():
             tgt_logits = agent(s_a_1, target=True)  # target net (no grad)
 
-        # ----------------  per-machine aggregation (also handles batch machines) -----------
+        # ----------------  per-resource aggregation (also handles batch resources) -----------
         q_list, t_list = [], []
         start0 = start1 = 0
 
@@ -131,7 +132,7 @@ class Algorithm:
 
             end0, end1 = start0 + sz0, start1 + sz1
 
-            # mean Q over for the case it's a batch machine
+            # mean Q over for the case it's a batch resource
             q_list.append(q_logits[start0:end0].mean())
 
             # ----- choose action indices inside this slice -----
@@ -171,7 +172,7 @@ class Algorithm:
             Note on the special loss calculation:.mean().pow(2) rather than typical .pow(2).mean(): we take the mean over the group slice first and then square, rather than the more typical approach of squaring individual TD errors and then averaging. This is because in our system-level calculation, rewards of all nested events are averaged together to form the system-level reward, and accordingly we want to compute the TD error on that average reward rather than on individual event rewards. This way, the loss reflects the error in predicting the average return for the entire group of nested events, which is more aligned with our overall objective.
             Doesn't impact gs=1 -> .pow(2).mean()
             """
-            losses.append((q_slice - t_slice).mean().pow(2)) # special loss 
+            losses.append(group_mean(q_value - target, slice(cursor, cursor + gs), agg_weights).pow(2)) # special loss: group mean (Eq. 12) or duration-weighted (Eq. 13)
 
             q_s.append(q_slice)
             t_s.append(t_slice)

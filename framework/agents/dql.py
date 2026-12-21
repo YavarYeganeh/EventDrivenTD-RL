@@ -12,17 +12,17 @@ class DDQN_Agent(nn.Module):
         Selects actions based on softmax sampling of scores.  
         Without skipping action!
         with checkpoint loading if path is provided.
-        constraint is regularization is implemented as a hard inductive bias
+        time-window constraint is regularization is implemented as a hard inductive bias
         this uses a stochastic policy for action selection.
     """
     
-    def __init__(self, input_dim=d_s_a, hidden_dim=1024, dropout=0.1, precision=torch.float32, checkpoint_path=None, device='cpu', constraint_regularization=True, explore_mode=False, *args, **kwargs):
+    def __init__(self, input_dim=d_s_a, hidden_dim=1024, dropout=0.1, precision=torch.float32, checkpoint_path=None, device='cpu', use_constraint_bias=True, explore_mode=False, *args, **kwargs):
    
         super().__init__()
         
         self.precision = precision
         self.device = device
-        self.constraint_regularization = constraint_regularization
+        self.use_constraint_bias = bool(use_constraint_bias) and constraint_id >= 0  # disabled when the system declares no constraint feature
         
         # we need Q-network and target Q-network
         self.q_net = self._build_network(input_dim, hidden_dim, dropout)
@@ -86,8 +86,8 @@ class DDQN_Agent(nn.Module):
             return idx.tolist(), s_a, raw_probs[idx.tolist()]
 
         # constraints
-        # apply a hard inductive bias to the probabilities for constraint (this implementation is only selecting actions and non differentiable)
-        if self.constraint_regularization:
+        # apply a hard inductive bias to the probabilities for time-window constraint (this implementation is only selecting actions and non differentiable)
+        if self.use_constraint_bias:
 
             constraint = s_a[:, constraint_id]
 
@@ -134,8 +134,8 @@ class DDQN_Agent(nn.Module):
         scores = self.forward(s_a, target=target)  # shape: (n,)
         raw_probs = F.softmax(scores, dim=0)
 
-        # Apply a hard inductive bias to the probabilities for constraint (this implementation is only selecting actions and non differentiable)
-        if self.constraint_regularization:
+        # Apply a hard inductive bias to the probabilities for time-window constraint (this implementation is only selecting actions and non differentiable)
+        if self.use_constraint_bias:
 
             constraint = s_a[:, constraint_id]
 
@@ -167,7 +167,7 @@ class DDQN_Agent(nn.Module):
     def _regulate_constraint_strict(self, constraint):
         
         mask = (constraint >= 1.0).float()
-        regulated_probs = mask / (mask.sum())  # re-normalize in case multiple fully constraintoded actions
+        regulated_probs = mask / (mask.sum())  # re-normalize in case multiple fully constraint-violating actions
         # print(f"Regulated probabilities (strict): {regulated_probs}")
         return regulated_probs
 
@@ -175,7 +175,7 @@ class DDQN_Agent(nn.Module):
 
         # push (boost) if constraint >= 2/3
         push = 1.0 + (constraint >= 2/3).float()
-        new_probs = probs + push # ensure at least half chance for partially constraintoded actions (0.5 probability for single partially constraintoded action)
+        new_probs = probs + push # ensure at least half chance for partially constraint-violating actions (0.5 probability for single partially constraint-violating action)
         regulated_probs = new_probs / new_probs.sum()  # re-normalize in case multiple entries are 1
         # print(f"Regulated probabilities (push): {regulated_probs}")
         return regulated_probs
@@ -184,7 +184,7 @@ class DDQN_Agent(nn.Module):
     def select_from_logit(self, logits, batch=False, batch_max=None):
 
         """  
-        This function selects actions based on logits and does not apply constraint regularization.        
+        This function selects actions based on logits and does not apply time-window constraint regularization.        
         """
 
         # logits are [n, 1]
@@ -323,17 +323,17 @@ class DDQN_Agent_stochastic_policy_explore(nn.Module):
         Selects actions based on softmax sampling of scores.  
         Without skipping action!
         with checkpoint loading if path is provided.
-        constraint is regularization is implemented as a hard inductive bias
+        time-window constraint is regularization is implemented as a hard inductive bias
         this uses a stochastic policy for action selection.
     """
     
-    def __init__(self, input_dim=d_s_a, hidden_dim=512, dropout=0.1, precision=torch.float32, checkpoint_path=None, device='cpu', constraint_regularization=True, *args, **kwargs):
+    def __init__(self, input_dim=d_s_a, hidden_dim=512, dropout=0.1, precision=torch.float32, checkpoint_path=None, device='cpu', use_constraint_bias=True, *args, **kwargs):
    
         super().__init__()
         
         self.precision = precision
         self.device = device
-        self.constraint_regularization = constraint_regularization
+        self.use_constraint_bias = bool(use_constraint_bias) and constraint_id >= 0  # disabled when the system declares no constraint feature
         
         # we need Q-network and target Q-network
         self.q_net = self._build_network(input_dim, hidden_dim, dropout)
@@ -387,8 +387,8 @@ class DDQN_Agent_stochastic_policy_explore(nn.Module):
         scores = self.forward(s_a, target=target)  # shape: (n,)
         raw_probs = F.softmax(scores, dim=0)
 
-        # Apply a hard inductive bias to the probabilities for constraint (this implementation is only selecting actions and non differentiable)
-        if self.constraint_regularization:
+        # Apply a hard inductive bias to the probabilities for time-window constraint (this implementation is only selecting actions and non differentiable)
+        if self.use_constraint_bias:
 
             constraint = s_a[:, constraint_id]
 
@@ -420,7 +420,7 @@ class DDQN_Agent_stochastic_policy_explore(nn.Module):
     def _regulate_constraint_strict(self, constraint):
         
         mask = (constraint >= 1.0).float()
-        regulated_probs = mask / (mask.sum())  # re-normalize in case multiple fully constraintoded actions
+        regulated_probs = mask / (mask.sum())  # re-normalize in case multiple fully constraint-violating actions
         # print(f"Regulated probabilities (strict): {regulated_probs}")
         return regulated_probs
 
@@ -428,7 +428,7 @@ class DDQN_Agent_stochastic_policy_explore(nn.Module):
 
         # push (boost) if constraint >= 2/3
         push = 1.0 + (constraint >= 2/3).float()
-        new_probs = probs + push # ensure at least half chance for partially constraintoded actions (0.5 probability for single partially constraintoded action)
+        new_probs = probs + push # ensure at least half chance for partially constraint-violating actions (0.5 probability for single partially constraint-violating action)
         regulated_probs = new_probs / new_probs.sum()  # re-normalize in case multiple entries are 1
         # print(f"Regulated probabilities (push): {regulated_probs}")
         return regulated_probs
@@ -437,7 +437,7 @@ class DDQN_Agent_stochastic_policy_explore(nn.Module):
     def select_from_logit(self, logits, batch=False, batch_max=None):
 
         """  
-        This function selects actions based on logits and does not apply constraint regularization.        
+        This function selects actions based on logits and does not apply time-window constraint regularization.        
         """
 
         # logits are [n, 1]

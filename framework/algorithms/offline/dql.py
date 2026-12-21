@@ -119,13 +119,13 @@ class Algorithm:
         with torch.no_grad():
             tgt_logits = agent(s_a_1, target=True)  # target net (no grad)
 
-        # ----------------  per-machine aggregation (also handles batch machines) -----------
+        # ----------------  per-resource aggregation (also handles batch resources) -----------
         q_list, t_list = [], []
         start0 = start1 = 0
         for sz0, sz1 in zip(s0_sizes, s1_sizes):
             end0, end1 = start0 + sz0, start1 + sz1
 
-            # mean Q over for the case it's a batch machine
+            # mean Q over for the case it's a batch resource
             q_list.append(q_logits[start0:end0].mean())
 
             # ----- choose action indices inside this slice -----

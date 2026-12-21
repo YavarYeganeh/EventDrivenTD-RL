@@ -12,7 +12,7 @@ class IQL_Agent(nn.Module):
         selects actions based on softmax sampling of scores.
         without skipping action!
         with checkpoint loading if path is provided.
-        constraint regularization is implemented as a hard inductive bias
+        time-window constraint regularization is implemented as a hard inductive bias
 
         iQL:
           - twin Q networks (q_net1, q_net2)
@@ -32,7 +32,7 @@ class IQL_Agent(nn.Module):
         precision=torch.float32,
         checkpoint_path=None,
         device='cpu',
-        constraint_regularization=True,
+        use_constraint_bias=True,
         explore_mode=False,
         *args,
         **kwargs
@@ -42,7 +42,7 @@ class IQL_Agent(nn.Module):
 
         self.precision = precision
         self.device = device
-        self.constraint_regularization = constraint_regularization
+        self.use_constraint_bias = bool(use_constraint_bias) and constraint_id >= 0  # disabled when the system declares no constraint feature
 
         # dims
         self.input_dim = input_dim
@@ -161,8 +161,8 @@ class IQL_Agent(nn.Module):
             idx = torch.arange(n, device=s_a.device)
             return idx.tolist(), s_a, raw_probs[idx.tolist()]
 
-        # constraints (constraint hard bias)
-        if self.constraint_regularization:
+        # constraints (time-window constraint hard bias)
+        if self.use_constraint_bias:
 
             constraint = s_a[:, constraint_id]
 
@@ -213,8 +213,8 @@ class IQL_Agent(nn.Module):
 
         raw_probs = F.softmax(scores, dim=0)
 
-        # Apply a hard inductive bias to the probabilities for constraint (non-differentiable selection)
-        if self.constraint_regularization:
+        # Apply a hard inductive bias to the probabilities for time-window constraint (non-differentiable selection)
+        if self.use_constraint_bias:
 
             constraint = s_a[:, constraint_id]
 
@@ -261,7 +261,7 @@ class IQL_Agent(nn.Module):
     def select_from_logit(self, logits, batch=False, batch_max=None):
 
         """
-        Selects actions based on logits and does not apply constraint regularization.
+        Selects actions based on logits and does not apply time-window constraint regularization.
         logits: shape [n, 1] or [n]
         """
 

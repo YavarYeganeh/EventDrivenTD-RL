@@ -185,7 +185,7 @@ class Algorithm:
         # policy logits on (s,a) candidates (used for AWR extraction)
         pi_logits = agent(s_a_0, which="pi")  # (n0,)
 
-        # ----------------  per-machine aggregation -----------
+        # ----------------  per-resource aggregation -----------
         q1_list, q2_list, t_list = [], [], []
         vloss_list, piloss_list = [], []
 
@@ -193,7 +193,7 @@ class Algorithm:
         for sz0, sz1 in zip(s0_sizes, s1_sizes):
             end0, end1 = start0 + sz0, start1 + sz1
 
-            # mean Q over for the case it's a batch machine
+            # mean Q over for the case it's a batch resource
             q1_list.append(q1_logits[start0:end0].mean())
             # q2_list.append(q2_logits[start0:end0].mean())
 

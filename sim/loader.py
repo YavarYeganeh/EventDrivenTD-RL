@@ -18,7 +18,7 @@ def load_system(
     Load a user-provided system builder.
 
     Example:
-        python simulate.py --system examples.simple_queue.system:build_system
+        python simulate.py --system examples.synthetic_fab
 
     The builder can have one of these signatures:
         build_system(config=config, cli_args=args, unknown_args=unknown)
@@ -27,7 +27,8 @@ def load_system(
         build_system()
     """
 
-    module_name, function_name = import_path.split(":", maxsplit=1)
+    module_name, _, function_name = import_path.partition(":")
+    function_name = function_name or "build_system"
     module = importlib.import_module(module_name)
     builder = getattr(module, function_name)
 

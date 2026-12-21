@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+results/
+data/
+*.bin
+.venv/
+.ipynb_checkpoints/

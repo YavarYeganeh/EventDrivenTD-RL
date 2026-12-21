@@ -29,7 +29,7 @@ if not config.training_mode:
     
     run_env(config.rand_init_time)  # run until init time with random policy
 
-    config.init_agent = True # flag to initialize the agent in ml_handler
+    config.init_agent = True # flag to initialize the agent in the dispatching runtime
 
     if config.load_agent: 
         config.policy_sync = True  # to flag for agent load
@@ -62,7 +62,7 @@ else:
 
             run_env(config.rand_init_time)  # run until init time with random policy
 
-            config.init_agent = True # flag to initialize the agent in ml_handler
+            config.init_agent = True # flag to initialize the agent in the dispatching runtime
 
             if config.load_agent: 
                 config.policy_sync = True  # to flag for agent load

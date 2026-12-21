@@ -1,7 +1,6 @@
 import csv
 import copy
 import numpy as np
-from scipy import stats
 import torch
 import torch.nn.functional as F
 from sklearn.metrics import mean_absolute_percentage_error
@@ -152,7 +151,7 @@ class Algorithm:
             end_taken = start_taken + int(taken_sz)
         
             lse = torch.logsumexp(q_all[start_all:end_all] / temp, dim=0) * temp
-            penalties.append(lse - q_taken[start_taken:end_taken].mean()) # for the case of batch machines (max would be less conservative than mean)
+            penalties.append(lse - q_taken[start_taken:end_taken].mean()) # for the case of batch resources (max would be less conservative than mean)
         
             start_all = end_all
             start_taken = end_taken
@@ -191,8 +190,8 @@ class Algorithm:
         agent.train()
 
         # ensure shapes are 1D (num_events,)
-        rewards = rewards.view(-1).to(device)
-        gammas = gammas.view(-1).to(device)
+        rewards = rewards.view(-1, 1).to(device)  # column [N,1]: [N] would broadcast against t_value [N,1] into an [N,N] target
+        gammas = gammas.view(-1, 1).to(device)
 
         # Q(s,a_data) (behavior-taken or action)
         q1_taken = agent(s_a_0, which="q1")
@@ -214,7 +213,7 @@ class Algorithm:
             q2_next_all = self.target_agent(s_a_1, which="q2")
             qmin_next_all = torch.min(q1_next_all, q2_next_all)
 
-        # ----------------  per-machine aggregation (also handles batch machines) -----------
+        # ----------------  per-resource aggregation (also handles batch resources) -----------
         q1_list, q2_list, t_list = [], [], []
         start0 = start1 = 0
 
@@ -222,7 +221,7 @@ class Algorithm:
         
             end0, end1 = start0 + sz0, start1 + sz1
 
-            # mean Q over for the case it's a batch machine
+            # mean Q over for the case it's a batch resource
             q1_list.append(q1_taken[start0:end0].mean())
             q2_list.append(q2_taken[start0:end0].mean())
 
@@ -239,7 +238,7 @@ class Algorithm:
                 act_idx = slice_logits.argmax().unsqueeze(0)
 
             # gather target-net values for those actions
-            t_list.append(qmin_next_all[act_idx].mean())
+            t_list.append(qmin_next_all[start1:end1][act_idx].mean())  # fix: slice-local indices
 
             start0, start1 = end0, end1
 
@@ -248,7 +247,7 @@ class Algorithm:
         q2_value = torch.stack(q2_list).unsqueeze(1).to(device)
         t_value = torch.stack(t_list).unsqueeze(1).to(device)
 
-        target = rewards + gammas * t_value  # Bellman target (num_events/num machines,)
+        target = rewards + gammas * t_value  # Bellman target (num_events/num resources,)
 
         # TD loss per event
         q1_td = q1_value - target

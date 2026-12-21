@@ -8,8 +8,10 @@ import torch.nn.functional as F
 from sklearn.metrics import mean_absolute_percentage_error
 
 from framework.agent import instantiate_agent
+from framework.weighted_aggregation import group_mean  # Eq. 12 (mean) or Eq. 13 (duration-weighted)
 from framework.encoder import d_s_a, d_s
 from framework.utils import sa_batchable, find_selected_ids_s_a
+from framework.policy_likelihood import ordered_pick_log_prob
 
 
 @torch.no_grad()
@@ -24,7 +26,7 @@ class Algorithm:
     PPO-style clipped actor update with twin Q critics and of a V network:
       - needs Q as well as V for the specific aggregation method
       - explicit data unpacking
-      - per-machine aggregation (handles batch machines)
+      - per-resource aggregation (handles batch resources)
       - per-group aggregation via group_sizes
       - twin critics + clipped min(Q1,Q2) for the baseline / target side
       - target critic soft updates for stability
@@ -78,7 +80,7 @@ class Algorithm:
         self.clip_eps = float(getattr(args, "ppo_clip_eps", 0.2))
         self.clip_log_ratio = float(getattr(args, "ppo_clip_log_ratio", 7)) # for safety
         self.entropy_coef = float(getattr(args, "ppo_entropy_coef", 0.01))
-        # self.adv_clip = float(getattr(args, "ppo_adv_clip", 0.05))
+        self.adv_clip = float(getattr(args, "ppo_adv_clip", -1))  # negative means no clipping
         self.target_tau = float(getattr(args, "target_tau", 0.005))
 
         self.init_stats(stats_path)
@@ -186,17 +188,17 @@ class Algorithm:
         returns probs (K,), log_probs (K,)
         """
 
-        probs = F.softmax(logits_slice, dim=0)
+        probs = F.softmax(logits_slice.to(torch.float64), dim=0)  # stable likelihood gradients for sharp policies
         
         if constraint_regularization:
             probs = self.agent.constraint_regularization(probs, s_a_all) # regularization for importance sampling
 
-        log_probs = torch.log(probs + 1e-6) # some constraints can make some probs 0 (in case)
+        log_probs = torch.log(probs + 1e-12) # same floor as the stored behavior log-prob (reward.extract_started)
 
         return probs, log_probs
     
 
-    def train_step(self, data, it):
+    def train_step(self, data, it, agg_weights=None):  # agg_weights: per-event duration weights (Eq. 13); None = mean (Eq. 12)
 
         args = self.args
         device = self.device
@@ -235,7 +237,7 @@ class Algorithm:
         # Next-state policy logits on all next candidates (online actor)
         pi_next_logits_all = agent(s_a_1, which="pi").view(-1)
 
-        # ----------------  per-machine aggregation (also handles batch machines) -----------
+        # ----------------  per-resource aggregation (also handles batch resources) -----------
         q1_list, q2_list, qmin_list, t_list, v0_list, v1_list = [], [], [], [], [], []
         start0 = 0
         start1 = 0
@@ -247,7 +249,7 @@ class Algorithm:
             end0 = start0 + sz0
             end1 = start1 + sz1
 
-            # mean Q over for the case it's a batch machine
+            # mean Q over for the case it's a batch resource
             q1_list.append(q1_taken[start0:end0].mean())
             q2_list.append(q2_taken[start0:end0].mean())
             qmin_list.append(torch.min(q1_taken[start0:end0], q2_taken[start0:end0]).mean())
@@ -302,7 +304,7 @@ class Algorithm:
             """
             TD error of nested events with different group sizes
             -
-            Note on the special loss calculation:.mean().pow(2) rather than typical .pow(2).mean(): we take the mean over the group slice first and then square, rather than the more typical approach of squaring individual TD errors and then averaging. This is because in our systen-level calculation, rewards of all nested events are averaged together to form the systen-level reward, and accordingly we want to compute the TD error on that average reward rather than on individual event rewards. This way, the loss reflects the error in predicting the average return for the entire group of nested events, which is more aligned with our overall objective.
+            Note on the special loss calculation:.mean().pow(2) rather than typical .pow(2).mean(): we take the mean over the group slice first and then square, rather than the more typical approach of squaring individual TD errors and then averaging. This is because in our system-level calculation, rewards of all nested events are averaged together to form the system-level reward, and accordingly we want to compute the TD error on that average reward rather than on individual event rewards. This way, the loss reflects the error in predicting the average return for the entire group of nested events, which is more aligned with our overall objective.
             Doesn't impact gs=1 -> .pow(2).mean()
             Equal to having: Assuming event q_value = r_group_contribution + r_event + gammas * t_value 
 
@@ -311,8 +313,8 @@ class Algorithm:
             shared_r_group = r_group[sl].mean()
 
             # mean aggregation
-            td1 = td1_r_g[sl].mean() - shared_r_group
-            td2 = td2_r_g[sl].mean() - shared_r_group 
+            td1 = group_mean(td1_r_g, sl, agg_weights) - shared_r_group
+            td2 = group_mean(td2_r_g, sl, agg_weights) - shared_r_group 
 
             td_g = 0.5 * (td1.pow(2) + td2.pow(2))
             td_list.append(td_g)
@@ -322,7 +324,7 @@ class Algorithm:
 
             # V loss per group
             # LV = E[ L_2( v(s) - r_group - gamma*V(s') ) ] with the same group-based mean aggregation approach as above for consistency with the TD loss
-            tdv_g = tdv_r_g[sl].mean() - shared_r_group
+            tdv_g = group_mean(tdv_r_g, sl, agg_weights) - shared_r_group
             v_loss_g = tdv_g.pow(2)
             v_loss_list.append(v_loss_g)
             
@@ -335,13 +337,15 @@ class Algorithm:
         # -------- advantage --------
         adv_per_event = (qmin_value - v0).detach() # using clipped double-Q target minus current V baseline (no explicit reward term, just TD error style advantage)
  
-        # -------- normalize and clip advantages --------
-        adv_per_event = (adv_per_event - adv_per_event.mean()) / (adv_per_event.std() + 1e-8)
-        # if self.adv_clip > 0.0:
-        #     adv_per_event = adv_per_event.clamp(-self.adv_clip, self.adv_clip)
+        # -------- normalize and clip advantages if requested --------
+        adv_per_event = (adv_per_event - adv_per_event.mean()) / (adv_per_event.std(unbiased=False) + 1e-8)
+        if self.adv_clip > 0.0:
+            adv_per_event = adv_per_event.clamp(-self.adv_clip, self.adv_clip)
 
         # -------- current logits --------
+        agent.eval()  # no dropout: ratio must compare the same function the simulator sampled from
         pi_curr_logits = agent(s_a_0_all, which="pi").view(-1)
+        agent.train()
 
         # -------- ratio and advantages --------
         start = 0
@@ -367,7 +371,7 @@ class Algorithm:
             selected_ids = find_selected_ids_s_a(s_a_0_all[start_a:end_a], s_a_0[start:end]) 
             
             # 3. Calculate Ratio
-            curr_log_selected = curr_log_probs_slice[selected_ids].sum()
+            curr_log_selected = ordered_pick_log_prob(curr_probs_slice, selected_ids)  # shared with behavior; sums remaining mass without cancellation
             old_logp_selected = log_prob_0[i] # torch.log(probs + 1e-6).sum(), # sum for the case batch/multi select actions
             log_ratio = curr_log_selected - old_logp_selected.detach()
             log_ratio_safe = torch.clamp(log_ratio, -self.clip_log_ratio, self.clip_log_ratio) # clip ratio numerical safety preventing exploding
@@ -383,13 +387,13 @@ class Algorithm:
             surr2 = ratio.clamp(1.0 - self.clip_eps, 1.0 + self.clip_eps) * adv_i
 
             # 6. Loss assembly
-            actor_loss_i = -torch.min(surr1, surr2) - self.entropy_coef * entropy
+            actor_loss_i = (-torch.min(surr1, surr2) - self.entropy_coef * entropy) * float(sz0 < sz0_a)  # forced pick (all candidates taken): no decision, no policy gradient
             
             # Collect results
             event_actor_losses.append(actor_loss_i)
             event_advantages.append(adv_i)
             event_entropies.append(entropy.detach())
-            event_ratios.append(ratio.detach())
+            event_ratios.append(ratio.detach() if sz0 < sz0_a else torch.ones_like(ratio).detach())
 
             # Update offsets for next iteration
             start = end
@@ -438,10 +442,15 @@ class Algorithm:
         # 4) PPO actor update using twin-Q advantage and v baseline
         # =========================
 
-        self.actor_optimizer.zero_grad(set_to_none=True)
-        actor_loss.backward()
-        torch.nn.utils.clip_grad_norm_(agent.policy_net.parameters(), args.grad_clip_maxnorm)
-        self.actor_optimizer.step()
+        _n_dec_true = sum(1 for _a, _b in zip(s0_sizes, s0_all_sizes) if int(_a) < int(_b))  # real decisions in the batch
+        _rs = torch.stack(event_ratios).view(-1)  # KL early stop (as in ppo.py): approx KL(behavior || current) over real decisions
+        approx_kl = float(((_rs - 1.0) - torch.log(_rs)).sum()) / max(1, _n_dec_true)
+        _target_kl = getattr(args, "ppo_target_kl", 0.05)
+        if _n_dec_true > 0 and actor_loss.requires_grad and (not _target_kl or approx_kl <= _target_kl):  # skip: no real decision, no gradient (strict masks), or policy drifted too far
+            self.actor_optimizer.zero_grad(set_to_none=True)
+            actor_loss.backward()
+            torch.nn.utils.clip_grad_norm_(agent.policy_net.parameters(), args.grad_clip_maxnorm)
+            self.actor_optimizer.step()
 
         #------------- target update -------------------
         soft_update(self.agent, self.target_agent, self.target_tau)

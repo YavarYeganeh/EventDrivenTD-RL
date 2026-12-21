@@ -6,12 +6,12 @@ import random
 
 class FIFO_Agent(object):
     
-    def __init__(self, constraint_regularization=True, *args, **kwargs):
+    def __init__(self, use_constraint_bias=True, *args, **kwargs):
 
         super().__init__()
-        self.constraint_regularization = constraint_regularization
+        self.use_constraint_bias = bool(use_constraint_bias) and constraint_id >= 0  # disabled when the system declares no constraint feature
 
-        print(f"FIFO (stochastic in practice) Agent is Selected -- With implemented constraint constraint = {self.constraint_regularization}!")
+        print(f"FIFO (stochastic in practice) Agent is Selected -- With implemented time-window constraint = {self.use_constraint_bias}!")
 
 
     def select(self, s_a, batch_list, batch=False, batch_max=None):
@@ -28,7 +28,7 @@ class FIFO_Agent(object):
            rest from the smallest non-None times.
         3) If there are no None values → choose n smallest times.
 
-        constraint constraint (same logic as Random_Agent)
+        time-window constraint (same logic as Random_Agent)
         -------------------------------------------------
         max_constraint = max(constraint)
 
@@ -62,8 +62,8 @@ class FIFO_Agent(object):
         # each item must implement: get_last_move_out_time()
         times = [item.get_last_move_out_time() for item in batch_list]
 
-        # ---------- constraint constraint ----------
-        if self.constraint_regularization:
+        # ---------- time-window constraint ----------
+        if self.use_constraint_bias:
 
             constraint = s_a[:, constraint_id]
 
@@ -120,7 +120,7 @@ class FIFO_Agent(object):
 
     def _regulate_constraint_strict(self, times, constraint, n):
 
-        # strict: allow only fully constraintoded (constraint >= 1.0), then apply FIFO on that subset
+        # strict: allow only fully constraint-violating (constraint >= 1.0), then apply FIFO on that subset
         constraint_idxs = [i for i, c in enumerate(constraint) if c >= 1.0]
 
         # If for some reason empty, fall back to standard FIFO
@@ -138,7 +138,7 @@ class FIFO_Agent(object):
 
     def _regulate_constraint_push(self, times, constraint, n):
 
-        # push: prioritize partially constraintoded (constraint >= 2/3), then fill remaining FIFO from others
+        # push: prioritize partially constraint-violating (constraint >= 2/3), then fill remaining FIFO from others
         constraint_idxs = [i for i, c in enumerate(constraint) if c >= 2/3]
         other_idxs = [i for i, c in enumerate(constraint) if c < 2/3]
 
@@ -165,7 +165,7 @@ class FIFO_Agent_Vanilla(object):
     def __init__(self, *args, **kwargs):
 
         super().__init__()
-        print("FIFO Agent is Selected -- Without constraint constraint!")
+        print("FIFO Agent is Selected -- Without time-window constraint!")
 
     def select(self, s_a, batch_list, batch=False, batch_max=None):
         """

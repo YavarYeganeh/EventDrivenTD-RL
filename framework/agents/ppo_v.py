@@ -25,7 +25,7 @@ class PPO_V_Agent(nn.Module):
     Selection:
       - based on policy logits
       - explore_mode toggles stochastic sampling vs greedy
-      - constraint regularization same as IQL (needs constraint_id)
+      - time-window constraint regularization same as IQL (needs constraint_id)
     """
 
     def __init__(
@@ -38,7 +38,7 @@ class PPO_V_Agent(nn.Module):
         precision=torch.float32,
         checkpoint_path=None,
         device="cpu",
-        constraint_regularization=True,
+        use_constraint_bias=True,
         explore_mode=False,
         *args,
         **kwargs
@@ -47,7 +47,7 @@ class PPO_V_Agent(nn.Module):
 
         self.precision = precision
         self.device = device
-        self.constraint_regularization = constraint_regularization
+        self.use_constraint_bias = bool(use_constraint_bias) and constraint_id >= 0  # disabled when the system declares no constraint feature
 
         self.input_dim = input_dim
         self.state_dim = state_dim
@@ -137,7 +137,7 @@ class PPO_V_Agent(nn.Module):
             idx = torch.arange(n, device=s_a.device)
             return idx.tolist(), s_a, raw_probs[idx.tolist()]
 
-        if self.constraint_regularization:
+        if self.use_constraint_bias:
             constraint = s_a[:, constraint_id]
             max_constraint = torch.max(constraint)
             constraint_strict = (max_constraint >= 1.0)
@@ -177,7 +177,7 @@ class PPO_V_Agent(nn.Module):
         scores = self.forward_policy(s_a)
         raw_probs = F.softmax(scores, dim=0)
 
-        if self.constraint_regularization:
+        if self.use_constraint_bias:
             probs = raw_probs
         else:
             probs = raw_probs

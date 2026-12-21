@@ -16,84 +16,73 @@
   </em>
 </p>
 
-`EventDrivenTD-RL` is a modular reinforcement learning framework for systems where decisions/actions are triggered by events rather than fixed time steps. It is designed for long-horizon control problems with delayed feedback, adaptive candidate sets, overlapping events, and system-level objectives.
+`EventDrivenTD-RL` is a modular reinforcement learning framework for systems where decisions are triggered by events
+rather than fixed time steps. It targets long-horizon control with delayed feedback, variable candidate sets,
+overlapping events and system-level objectives.
 
-The framework was developed in the context of event-driven reinforcement learning for semiconductor fabrication, but the public repository is intended to provide the **generic RL framework only**. It does **not** include proprietary industrial data, private simulator internals, confidential scenario files, or application-specific database schemas.
+The repository contains the **generic RL framework** and **two synthetic cases**, runnable example systems built for
+benchmarking:
+
+| Synthetic case | What it is | Where a learned policy can gain |
+|---|---|---|
+| `examples.synthetic_fab` | A synthetic re-entrant flow line in the style of semiconductor manufacturing | family setups as long as the processing, tight waiting-time windows with rework, batch tools, failures |
+| `examples.healthcare_cas` | A synthetic hospital acute-care network, modeled as a complex adaptive system | imaging changeovers, deterioration while waiting, abandonment, reputation-driven demand, fatigue, re-visits |
+
+Both synthetic cases are generated from seeds and contain no real data. They are designed so that dispatching
+decisions matter: simple rules (FIFO, SPT, random) ignore setups and the system state, and there is clear room for a
+learned policy to improve throughput, cycle time and waiting time. They also serve as templates for connecting your
+own simulator.
 
 ## Associated Paper
 
-This repository accompanies the research framework described in:
-
 **Event-Driven Reinforcement Learning Enables Long-Horizon Control in Semiconductor Fabrication**
-
-The paper studies reinforcement learning for long-horizon control in event-driven systems, using semiconductor fabrication as a challenging representative application. The code in this repository is intended to provide the reusable RL framework independent of proprietary data and simulator internals.
 
 <p align="center">
     <a href="https://arxiv.org/abs/2606.10705">📄 Read the Paper (arXiv:2606.10705)</a>
 </p>
 
-## Overview
+The paper uses semiconductor manufacturing as a demanding application. This repository provides the reusable
+framework only: it does not include proprietary data, industrial simulators or confidential scenarios.
 
-Many real-world control systems are naturally event-driven:
+## Quickstart
 
-- Manufacturing and production systems;
-- Semiconductor fabrications
-- Logistics and supply chains;
-- Healthcare operations;
-- Telecommunications and network control;
-- Resource-constrained service systems;
-- SimPy and discrete-event simulation environments;
-- Digital-twin-based control systems.
+```bash
+git clone https://github.com/YavarYeganeh/EventDrivenTD-RL.git
+cd EventDrivenTD-RL
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt        # install the torch build that matches your CUDA first, if you use a GPU
 
-In such systems:
+# 1. run a dispatching rule on the synthetic fab case and look at the KPIs
+python simulate.py --system examples.synthetic_fab --system_args "--preset small" \
+    --agent fifo --horizon_time 2400 --output_dir results/first_run
 
-- Dctions occur at irregular decision times;
-- Actions may have variable duration;
-- Multiple events may overlap;
-- Feasible action sets may change at every decision;
-- Local actions may influence delayed global objectives;
-- Rewards may be sparse, delayed, or computed over time windows;
-- One-step Markov transitions may be insufficient for credit assignment.
+# 2. train SAC online (simulation workers on CPU, learner on GPU if available)
+python train_online.py --system examples.synthetic_fab --system_args "--preset small" \
+    --algorithm sac --train_scenarios 0 1 2 3 4 5 6 7 --sim_duration 14400 --latent_dim 512
 
-`EventDrivenTD-RL` addresses these issues by separating the reusable RL core from the application-specific environment through a modular adapter structure.
+# 3. compare the trained policy with rules on unseen test scenarios
+python evaluate.py --system examples.synthetic_fab --system_args "--preset small" --latent_dim 512 \
+    --policies fifo spt random sac=results/online_training/<timestamp>/<run>/checkpoints/ckpt_final_<n>.pt \
+    --scenarios 100 101 102 103 104 105 106 107 108 109
+```
+
+Replace `examples.synthetic_fab` by `examples.healthcare_cas` to run the same commands on the synthetic healthcare case.
+Every system takes `--preset small|medium|large` and `--structure_seed <int>` in `--system_args`.
 
 ## Key Features
 
-- Generic event-driven simulation interface
-- SimPy-compatible adapter structure
-- Candidate-set action selection with variable action spaces
-- Event-level and group-level reward support
-- Event-group temporal-difference learning
-- Offline training from stored experience
-- Online training through simulator interaction
-- Generic encoder interfaces
-- Generic reward-model interfaces
-- Replay-buffer and sampler utilities
-- Multiple model-free RL backbones
-- Modular agent factory
-- Generic placeholder system for testing package wiring
-- Compatibility wrappers for migration from application-specific systems
-- Efficient GPU-based policy optimization
-- Parallel simulation-worker support for online training
-- Simultaneous simulator interaction and trainer updates through shared-memory coordination
-
-The package separates:
-
-```text
-environment interaction
-state/action encoding
-reward construction
-experience storage
-experience sampling
-event grouping
-temporal-difference aggregation
-policy optimization
-logging and evaluation
-```
+- Candidate-set action selection with variable action spaces (one row per candidate)
+- Event-level and system-level rewards; group (segment or parent-event) temporal-difference aggregation
+- Mean (Eq. 12) and duration-weighted (Eq. 13 by parent event, Eq. 14 by segment) TD aggregation
+- Offline training from stored experience and online training through simulator interaction
+- Started-but-unfinished events are part of the TD groups (bootstrapped from the window's end state)
+- Parallel CPU simulation workers and a GPU learner coordinated through shared memory
+- Value-based, conservative, implicit, policy-gradient and entropy-regularized backbones
+- Credit-assignment baselines (return decomposition, RUDDER, sequence TD, PPO with GAE) to isolate the TD aggregation
+- Heuristic baselines (random, FIFO, SPT) with an optional time-window constraint bias
+- Generic system interface: SimPy-based example systems, and a small runtime for plugging in your own simulator
 
 ## Training Modes
-
-`EventDrivenTD-RL` supports two complementary training modes: **offline training** and **online training**. Both use the same modular RL core, including the encoder, reward, replay, sampler, and algorithm interfaces, but differ in how experience is generated and consumed.
 
 <table>
   <tr>
@@ -110,397 +99,197 @@ logging and evaluation
   </tr>
 </table>
 
-In **offline training**, the policy is learned from a fixed dataset of previously collected experience. The simulator or environment does not need to run during gradient updates: stored transitions are loaded, sampled through the replay/sampler interface, and used to train the agent efficiently. This mode is useful for pretraining, conservative offline RL, checkpoint selection, and learning when direct exploration is costly, risky, or unavailable.
+In **offline training** the policy is learned from a fixed dataset (`collect_offline.py` → `train_offline.py`).
+In **online training** (`train_online.py`) one simulation worker per scenario runs on CPU and writes experiences to a
+shared-memory replay buffer, while the learner samples event groups, updates the policy (GPU or CPU) and the workers
+synchronize to the new checkpoint. Offline checkpoints can initialize online training (`--use_pretrained`).
 
-In **online training**, the policy is improved through interaction with an event-driven simulator or system adapter. The environment generates new experience while the training process updates the agent from recent or replayed data. This enables policy synchronization, simulator-based fine-tuning, adaptive exploration, and continued improvement after offline pretraining. The design is efficient because of parallel simulations can run on CPU while neural-network optimization runs on GPU.
-
-Together, the two modes support a practical workflow for long-horizon event-driven control: learn an initial policy from stored experience, then refine it through controlled online interaction.
-
-| Mode | Experience source | Main use | Efficiency benefit |
-|---|---|---|---|
-| Offline | Fixed replay/logged data | Pretraining, offline policy optimization, conservative RL, model selection | No simulator interaction needed during training, CPU data loading and GPU training |
-| Online | New simulator/system interaction | Fine-tuning, online policy optimization, exploration, policy improvement, safe initialization before live interaction | CPU simulations and GPU training can be pipelined |
+| Mode | Experience source | Main use |
+|---|---|---|
+| Offline | Logged experience of behavior policies | Pretraining, conservative/implicit RL, model selection |
+| Online | New simulator interaction | Fine-tuning, exploration, policy improvement |
 
 ## Supported RL Backbones
 
-The framework includes wrappers and agents for several reinforcement learning families in the different modes adopted by the proposed Aggregating Temporal Difference method:
+| `--algorithm` | Mode | Description |
+|---|---|---|
+| `dql` | online, offline | Double DQN with target network |
+| `sac` | online | Discrete SAC over the candidate set, twin Q, automatic temperature |
+| `ppo` (= `ppo_q`), `ppo_q_v` | online | Clipped policy gradient with a twin-Q (and V) baseline |
+| `ppo --ppo_adv gae` | online | PPO with a V critic and GAE (baseline) |
+| `sac --credit rd / rudder / seq` | online | Return decomposition, RUDDER, sequence TD (credit-assignment baselines) |
+| `cql_q`, `cql_ac` | offline | Conservative Q-learning (Q-only and actor-critic) |
+| `iql`, `iql_twin_q`, `iql_polyak` | offline | Implicit Q-learning variants |
+| `random`, `fifo`, `spt` | rules | Heuristic baselines (`--agent` / `--policies`) |
 
-| Algorithm family | Description |
-|---|---|
-| DQL / DDQN | Value-based learning with target networks |
-| CQL | Conservative Q-learning for offline RL |
-| IQL | Implicit Q-learning with value learning and advantage-weighted policy extraction |
-| PPO-style methods | Clipped policy-gradient updates with event-driven advantage construction |
-| SAC-style methods | Entropy-regularized actor-critic learning |
-| Weighted TD | Weighted temporal-difference aggregation for event groups |
-| Heuristic agents | Random, FIFO-style, and minimum-feature / SPT-style baselines |
+TD aggregation (online): `--td_agg mean` (default, segments of `--segment_length`), `--td_agg weighted`
+(duration weights in the segment), `--td_agg weighted --weighted_by event --sampler latest` (duration weights in the
+latest parent event).
 
-*More algorithms can be integrated.*
+## The Synthetic Cases
 
-<!-- ## Simulator Integration
+Both synthetic cases are built on a small SimPy engine (`examples/common/shop.py`): flows of several types follow
+routes of steps, each step needs a resource of a resource group, and a free resource asks the policy which waiting
+flow(s) to take. The candidate rows include the features a good policy needs (setup match, waiting time relative
+to the window, processing time, downstream queue, ...); the rules use only a few of them.
 
-A key motivation of the package is efficient training. When integrated with a SimPy-compatible simulator, multiple simulation workers can run in parallel on CPU while the trainer performs batched neural-network updates on GPU. This enables simultaneous environment interaction, replay generation, policy optimization, and checkpoint synchronization, which is especially useful for long-horizon event-driven systems where simulation and learning can otherwise become computational bottlenecks.
+**Synthetic fab** (`examples/synthetic_fab`). Tool groups, flow types and re-entrant routes are drawn from a seed
+(`--structure_seed`).
+- About half of the single-flow tool groups need a setup when the family changes, and a setup takes 1 to 2 times
+  the processing time. The tool groups are sized for a setup-aware schedule, so a policy that ignores setups
+  (FIFO, SPT) loses capacity near the bottlenecks, and work in process grows.
+- Steps after batch tools (and a few others) must start within 60-180 time units. A late start needs rework (the
+  processing takes twice as long).
+- Batch tools process several flows of one family, and tools fail at random.
 
-`EventDrivenTD-RL` provides the reinforcement-learning framework, but it is not a standalone simulator.  
-To run meaningful experiments, the framework must be integrated with an external event-driven simulator or environment.
+| preset | tool groups (setup / batch) | flow types | tools | steps per route |
+|---|---|---|---|---|
+| small | 8 (4 / 1) | 3 | ~40 | ~17 |
+| medium | 16 (9 / 2) | 6 | ~90 | ~34 |
+| large | 30 (12 / 4) | 12 | ~290 | ~68 |
 
-The preferred integration style is a **SimPy-compatible simulator**, since the framework is designed around asynchronous event execution, variable decision times, and event-driven interaction. Other discrete-event simulators can also be used if they expose the required adapter interface.
+**Healthcare complex adaptive system** (`examples/healthcare_cas`). Triage, physicians, imaging, a batch lab
+analyzer, treatment, specialists and discharge serve patients on synthetic pathways with re-assessments.
+- Imaging is scarce and switches between three modalities. A changeover takes longer than an exam, so the exam
+  order sets the imaging capacity.
+- The system adapts while it runs. Waiting patients can deteriorate (higher acuity, and longer service for the rest
+  of the stay), low-acuity patients abandon, and arrivals follow a daily cycle scaled by the hospital's reputation
+  (recent waits versus targets). Staff slow down with fatigue, and patients who waited long return more often.
+- The time-window constraint is the target waiting time of the patient's acuity level.
 
-The simulator is responsible for system evolution, event execution, and candidate generation. The RL framework is responsible for encoding, reward construction, replay storage, sampling, policy optimization, checkpointing, and training coordination.
+| preset | resource groups | staff / units | pathways | arrivals per day (nominal) |
+|---|---|---|---|---|
+| small | 7 | ~21 | 4 | 120 |
+| medium | 7 | ~41 | 8 | 220 |
+| large | 12 | ~82 | 14 | 450 |
 
-In online mode, the framework supports simultaneous simulation and training. Simulation workers can run on CPU, while the learning process performs neural-network optimization on GPU. Experience and synchronization signals can be exchanged through shared-memory structures, enabling efficient interaction between the simulator and trainer.
+Scenarios (`--scenario_id`, `--train_scenarios`, `--scenarios`) change the demand mix, load level and all random
+streams. The structure stays fixed for a given `--preset` and `--structure_seed`. Keep training and test scenarios
+disjoint (for example 0-7 for training, 100-109 for testing).
 
-```text
-Event-driven simulator
-        |
-        v
-System adapter
-        |
-        v
-Encoder + reward model
-        |
-        v
-Replay buffer and sampler
-        |
-        v
-RL algorithm and agent
-        |
-        v
-Updated policy
-```
+Evaluation metrics (`evaluate.py`, `simulate.py --output_dir`): throughput and completed operations per 1000
+time units, mean and 90th-percentile cycle time, mean waiting time, constraint-violation rate, lost flows
+(abandonment), final WIP, setups per 1000 time units, and rework (fab) or deteriorations (healthcare).
 
-This design keeps simulator-specific logic outside the RL core and allows the same framework to be reused across different event-driven systems.
+## Connecting Your Own System
 
---- -->
+A system adapter is a Python package with two functions:
 
+```python
+# my_system/__init__.py  -- keep the module light: no torch / framework imports at the top
+def get_spec(system_args):
+    return dict(
+        state_dim=40,                  # shared state block of every candidate row
+        state_action_dim=70,           # row width = state + candidate (action) features
+        constraint_index=55,           # optional: normalized time-window feature (>= 1 means deadline reached)
+        processing_time_index=52,      # optional: used by the SPT rule
+        batchable_index=-1, batch_max_index=-1, batch_max_scale=1.0,   # optional batch-resource features
+        reward_norm="",                # optional: JSON from tools/fit_reward_norm.py
+    )
 
-## Simulator Integration
-
-`EventDrivenTD-RL` provides the reinforcement-learning framework, but it is not a standalone simulator. To run meaningful experiments, it must be integrated with an external event-driven simulator or environment, preferably a **SimPy-compatible simulator**.
-
-The package follows an **ISM-style integration concept**: the simulator handles system dynamics, event execution, and candidate generation, while the RL framework handles state/action encoding, reward construction, replay storage, sampling, policy optimization, and checkpoint synchronization.
-
-New simulators should be connected through the provided **system and action interfaces** rather than by modifying the RL core. A simulator adapter should expose the current state, feasible candidate actions, action execution, and generated experience records.
-
-A key motivation is efficient training. In online mode, multiple simulation workers can run in parallel on CPU while the trainer performs batched neural-network updates on GPU. This enables simultaneous simulator interaction, replay generation, policy optimization, and policy synchronization, which is especially useful for long-horizon event-driven systems.
-
-```text
-Event-driven simulator
-        |
-        v
-System / action interface
-        |
-        v
-Encoder + reward model
-        |
-        v
-Replay buffer and sampler
-        |
-        v
-RL algorithm and agent
-        |
-        v
-Updated policy
-```
-
-This design keeps simulator-specific logic outside the RL core and allows the same framework to be reused across different event-driven systems.
-
-Conceptually, a simulator adapter should provide:
-```text
-def get_state():
-    ...
-
-def get_candidate_actions():
-    ...
-
-def apply_action(action):
-    ...
-
-def collect_experience():
+def build_system(config=None, cli_args=None, unknown_args=None):
+    from my_system.system import MySystem          # heavy imports here
     ...
 ```
 
-<!-- --- -->
+The simplest route is to subclass `examples.common.shop.ShopSystem`, as both examples do. For any other simulator,
+use the dispatching runtime directly (`sim/dispatch.py`):
+
+```python
+selected = runtime.decide(resource_name, s_a, candidates, now, batch=False, event_times=...)  # at each decision
+runtime.no_candidate(resource_name, state, now)        # a resource asked but nothing was available
+kpi.start_event(resource_name, queue_time, idle_time, in_time); kpi.end_event(resource_name, out_time)
+kpi.update(now, sat=utilization, wl=workload_indicator, moves_inc=..., end_inc=...)
+```
+
+The runtime selects candidates with the current policy, builds started/completed experiences with event and system
+rewards, writes them to the replay buffer during training and synchronizes the policy checkpoint. The framework reads
+the encoding sizes from the spec (`framework/system_spec.py`), so networks adapt to any system. Then fit the reward
+normalization once:
+
+```bash
+python tools/fit_reward_norm.py --system my_system --system_args "..." --out my_system/reward_norm.json
+```
 
 ## Code Structure
 
-The repository is organized around three main executable blocks:
-
-```text
-simulate.py
-train_offline.py
-train_online.py
-```
-
-These scripts form the main user-facing interface of the framework.
-
 ```text
 .
-├── simulate.py
-├── train_offline.py
-├── train_online.py
+├── simulate.py              simulation worker (training) / single evaluation run
+├── train_online.py          online training: CPU simulation workers + learner
+├── train_offline.py         offline training from a collected dataset
+├── collect_offline.py       collect an offline dataset with behavior policies
+├── evaluate.py              compare policies on test scenarios (mean ± 95% CI)
 │
-├── framework/
-│   ├── agent.py
-│   ├── encoder.py
-│   ├── replay_buffer.py
-│   ├── sampler.py
-│   ├── reward.py
-│   ├── utils.py
-│   ├── agents/
-│   │   ├── random.py
-│   │   ├── fifo.py
-│   │   ├── spt.py
-│   │   ├── dql.py
-│   │   ├── cql.py
-│   │   ├── iql.py
-│   │   ├── ac_generic.py
-│   │   └── ppo_v.py
-│   └── algorithms/
-│       ├── offline/
-│       └── online/
+├── framework/               RL core (system independent)
+│   ├── encoder.py           encoding contract (sizes and feature indices from the system spec)
+│   ├── system_spec.py       loads a system adapter's spec
+│   ├── replay_buffer.py     shared-memory replay buffer (started / completed experiences)
+│   ├── sampler.py           segment, latest-parent and offline samplers
+│   ├── weighted_aggregation.py   duration-weighted aggregation (Eq. 13)
+│   ├── reward.py            event and system rewards, segment rewards
+│   ├── reward_redistribution.py, event_order.py   credit-assignment baselines
+│   ├── agent.py, agents/    agents (networks, selection, checkpoints) and rules
+│   ├── algorithms/offline/, algorithms/online/
+│   └── utils.py
 │
-├── sim/*
-│
-├── encoder/*
-│
-├── rewards/*
-│
-└── preprocessing/*
+├── sim/                     system interface, simulation worker, dispatching runtime, shared memory
+├── examples/
+│   ├── common/shop.py       SimPy engine shared by the examples
+│   ├── synthetic_fab/
+│   └── healthcare_cas/
+├── tools/fit_reward_norm.py
+└── tests/
 ```
 
-### Main Blocks
+## Command-Line Reference
 
-| Block | Purpose |
+The most used options (all scripts have `-h`):
+
+| Script | Options |
 |---|---|
-| `simulate.py` | Starts the simulation interface and connects the RL policy to the event-driven environment. |
-| `train_offline.py` | Trains an agent from stored experience without active simulator interaction. |
-| `train_online.py` | Trains an agent while interacting with one or more simulation workers. |
+| all | `--system`, `--system_args`, `--latent_dim` (network width; must match between training and evaluation) |
+| `simulate.py` | `--agent`, `--load_agent --load_path`, `--scenario_id`, `--seed`, `--warmup_time`, `--horizon_time`, `--output_dir` |
+| `train_online.py` | `--algorithm`, `--train_scenarios`, `--sim_duration`, `--sim_interval_time`, `--td_agg`, `--weighted_by`, `--sampler`, `--segment_length`, `--replay`, `--grad_steps`, `--rb_cap`, `--use_pretrained --load_path`, `--device`, `--r_*` reward weights |
+| `collect_offline.py` | `--scenarios`, `--agents`, `--horizon_time`, `--data_path` |
+| `train_offline.py` | `--algorithm`, `--data_path`, `--num_iterations`, `--num_sampled_seeds`, `--td_agg event|action`, `--device` |
+| `evaluate.py` | `--policies` (rules, `agent=checkpoint` or a checkpoint path), `--scenarios`, `--horizon_time`, `--workers` |
 
-### Framework Core
+Rewards: event reward `r_alpha·z(−process time) + r_beta·z(−idle time) + r_zeta·constraint penalty`; system reward
+`r_gamma·z(Δ completed operations) + r_delta·z(Δ workload indicator) + r_phi·z(Δ completed flows)`.
+`train_online.py` defaults to the constraint and system terms (`r_alpha = r_beta = r_phi = 0`).
 
-The `framework/` directory contains the reusable RL core.
-
-| Module | Purpose |
-|---|---|
-| `framework/agent.py` | Agent construction, policy loading, and checkpoint utilities. |
-| `framework/replay_buffer.py` | Experience storage for event-driven transitions. |
-| `framework/sampler.py` | Sampling and temporal aggregation of event-driven experience. |
-| `framework/reward.py` | Reward aggregation for event-level and group-level feedback. |
-| `framework/encoder.py` | Bridge between simulator-specific encodings and the RL core. |
-| `framework/utils.py` | Shared utilities for logging, seeding, exploration, and process coordination. |
-
-### Agents and Algorithms
-
-The repository already includes several agents and algorithm implementations under:
-
-```text
-framework/agents/
-framework/algorithms/offline/
-framework/algorithms/online/
-```
-
-These modules are intentionally extensible. New agents, offline algorithms, online algorithms, samplers, encoders, or reward models can be added without changing the main training scripts, as long as they follow the same basic interfaces used by the existing implementations.
-
-```text
-new agent          -> framework/agents/
-new offline method -> framework/algorithms/offline/
-new online method  -> framework/algorithms/online/
-new sampler        -> framework/sampler.py or a sampler module
-new reward model   -> framework/reward.py or rewards/
-new simulator      -> sim/ or an external simulator adapter
-```
-
-<!-- --- -->
-
-
-## Requirements
-
-Main dependencies:
-
-```txt
-torch>=2.4.1
-numpy>=2.2.1
-pandas>=2.2.3
-simpy>=4.1.1
-```
-
-### Environment Setup
-
-Using `venv`:
+### Typical workflow
 
 ```bash
-git clone https://github.com/YavarYeganeh/EventDrivenTD-RL.git
-cd EventDrivenTD-RL
+# offline pretraining on rule-generated data
+python collect_offline.py --system examples.healthcare_cas --system_args "--preset medium" \
+    --scenarios 0 1 2 3 4 5 6 7 --data_path data/offline/hc_medium
+python train_offline.py --algorithm cql_ac --data_path data/offline/hc_medium --num_iterations 50000
 
-python -m venv .venv
-source .venv/bin/activate
+# online fine-tuning from the offline checkpoint
+python train_online.py --system examples.healthcare_cas --system_args "--preset medium" --algorithm sac \
+    --use_pretrained --load_path results/offline_training/<timestamp>/<run>/checkpoints/ckpt_final_50000.pt
 
-python -m pip install --upgrade pip
-pip install -r requirements.txt
+# evaluation on unseen scenarios
+python evaluate.py --system examples.healthcare_cas --system_args "--preset medium" \
+    --policies fifo spt sac=results/online_training/<timestamp>/<run>/checkpoints/ckpt_final_<n>.pt \
+    --scenarios 100 101 102 103 104
 ```
 
-Using Conda:
+`train_offline.py` reads the system from the dataset (`dataset.json`), so it does not need `--system`.
+
+Reproducibility: runs are seeded (`--seed`, scenario ids) and use deterministic torch kernels (the scripts set
+`CUBLAS_WORKSPACE_CONFIG=:4096:8` when it is not already set).
+
+## Tests
 
 ```bash
-git clone https://github.com/YavarYeganeh/EventDrivenTD-RL.git
-cd EventDrivenTD-RL
-
-conda create -n eventdriven-td-rl python=3.10 -y
-conda activate eventdriven-td-rl
-
-python -m pip install --upgrade pip
-pip install -r requirements.txt
+python -m unittest discover -s tests -v      # unit tests (seconds) and end-to-end pipeline tests (a few minutes)
 ```
 
-On Windows PowerShell:
-
-```powershell
-git clone https://github.com/YavarYeganeh/EventDrivenTD-RL.git
-cd EventDrivenTD-RL
-
-python -m venv .venv
-.venv\Scripts\Activate.ps1
-
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-```
-
-<!-- --- -->
-
-
-## Example Command-Line Usage
-
-The three main entry points can be used through command-line arguments.  
-The examples below are intentionally generic; exact arguments may depend on the simulator adapter, algorithm, sampler, and experiment configuration.
-
-<!-- --- -->
-
-### Simulation
-
-The simulation entry point connects the RL policy to an event-driven simulator or runs a simulation worker during online training.
-
-```bash
-python simulate.py --system <simulator_adapter> --agent <agent_name> --load_path <checkpoint_path>
-```
-
-**Usage: `simulate.py [-h]`**
-
-- `--system` : Path to the simulator adapter or system builder.
-- `--agent` : Agent or policy type to use during simulation.
-- `--load_path` : Path to a saved checkpoint.
-- `--train` : Run the simulator as a training worker.
-- `--horizon_time` : Simulation horizon or stopping time.
-- `--output_dir` : Directory for logs, generated experience, or evaluation results.
-- `--precision` : Numerical precision used by the policy.
-
-Example:
-
-```bash
-python simulate.py \
-  --system my_project.my_system:build_system \
-  --agent dql \
-  --load_path ./results/checkpoints/agent.pt
-```
-
-<!-- --- -->
-
-### Offline Training
-
-Offline training learns from stored experience without running the simulator during gradient updates.
-
-```bash
-python train_offline.py --algorithm <algorithm_name> --data_path <dataset_path> --num_iterations <steps>
-```
-
-**Usage: `train_offline.py [-h]`**
-
-- `--algorithm` : Offline RL algorithm to train.
-- `--data_path` : Path to stored experience or replay data.
-- `--meta_data_path` : Optional path to precomputed metadata.
-- `--num_iterations` : Number of training iterations.
-- `--seed` : Random seed for reproducibility.
-- `--device` : Training device, such as CPU or CUDA.
-- `--dtype` : Numerical precision for training.
-- `--td_agg` : Temporal-difference aggregation mode.
-- `--gamma` : Discount factor or bootstrapping coefficient.
-- `--lr` : Learning rate.
-- `--save_interval` : Checkpoint saving interval.
-
-Example:
-
-```bash
-python train_offline.py \
-  --algorithm dql \
-  --data_path ./data/offline \
-  --num_iterations 100000 \
-  --device cuda
-```
-
-<!-- --- -->
-
-### Online Training
-
-Online training improves a policy through simulator interaction. Simulation workers generate new event-driven experience while the trainer updates the policy.
-
-```bash
-python train_online.py --algorithm <algorithm_name> --train_scenarios <source_ids> --num_iterations <steps>
-```
-
-**Usage: `train_online.py [-h]`**
-
-- `--algorithm` : Online RL algorithm to train.
-- `--train_scenarios` : List of simulator sources or training instances.
-- `--use_pretrained` : Start from a pretrained checkpoint.
-- `--load_path` : Path to the pretrained checkpoint.
-- `--num_iterations` : Number of online interaction/training iterations.
-- `--seed` : Random seed for reproducibility.
-- `--rb_cap` : Replay-buffer capacity.
-- `--sampler` : Sampling strategy for online replay.
-- `--td_agg` : Temporal-difference aggregation mode.
-- `--sim_interval_time` : Amount of simulator time advanced between training updates.
-- `--replay` : Number of replay passes per interaction step.
-- `--grad_steps` : Number of gradient updates per sampled batch.
-- `--precision` : Numerical precision for training and policy synchronization.
-
-Example:
-
-```bash
-python train_online.py \
-  --algorithm sac \
-  --use_pretrained \
-  --load_path ./results/offline/checkpoints/agent.pt \
-  --num_iterations 15000 \
-  --precision float32
-```
-
-<!-- --- -->
-
-### Typical Workflow
-
-For instance, a complete workflow may look like:
-
-```bash
-# 1. Verify simulator integration
-python simulate.py \
-  --system my_project.my_system:build_system \
-  --agent random
-
-# 2. Train an initial policy offline
-python train_offline.py \
-  --algorithm dql \
-  --data_path ./data/offline \
-  --num_iterations 100000
-
-# 3. Fine-tune the policy online
-python train_online.py \
-  --algorithm sac \
-  --use_pretrained \
-  --load_path ./results/offline/checkpoints/agent.pt \
-  --num_iterations 15000
-```
-
-In practice, users should adapt these commands to their simulator, dataset, reward model, and training configuration.
+The pipeline tests run, for both example systems: offline collection, offline training, online training on CPU (and
+GPU when available), and evaluation of rules and trained checkpoints.
 
 ## Citation
 
@@ -518,8 +307,6 @@ Yeganeh, Y., Shekari, M., Frigerio, N., Pagano, D., & Matta, A. (2026). *Event-D
 
 ## Contributing
 
-Contributions are welcome. Feel free to contribute by improving the code, adding examples, extending documentation, fixing bugs, or proposing new event-driven RL components.
-
-For bugs, questions, feature requests, or documentation problems, please open an issue on the GitHub repository.
-
-When contributing, please keep the repository generic and avoid adding proprietary data, private simulator details, confidential scenario identifiers, or application-specific schemas.
+Contributions are welcome: bug fixes, new agents and algorithms, new example systems, documentation. Please open an
+issue for bugs and questions. Keep the repository generic: do not add proprietary data, private simulator details,
+confidential scenario identifiers or application-specific schemas.

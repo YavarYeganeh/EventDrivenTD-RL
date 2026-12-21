@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from sklearn.metrics import mean_absolute_percentage_error
 
 from framework.agent import instantiate_agent
+from framework.weighted_aggregation import group_mean  # Eq. 12 (mean) or Eq. 13 (duration-weighted)
 from framework.encoder import d_s_a, d_s
 
 
@@ -24,7 +25,7 @@ class Algorithm:
     """
     SAC-style actor update with twin Q critics in the exact implementation style of PPO:
       - explicit data unpacking
-      - per-machine aggregation (handles batch machines)
+      - per-resource aggregation (handles batch resources)
       - per-group aggregation via group_sizes
       - twin critics + clipped min(Q1,Q2) for the soft value / target side
       - target critic soft updates for stability
@@ -208,7 +209,7 @@ class Algorithm:
         return c * t_ent
 
 
-    def train_step(self, data, it):
+    def train_step(self, data, it, agg_weights=None):  # agg_weights: per-event duration weights (Eq. 13); None = mean (Eq. 12)
 
         args = self.args
         device = self.device
@@ -233,15 +234,15 @@ class Algorithm:
 
         # target
         with torch.no_grad():
-            q1_next_all = target_agent(s_a_1, which="q1").view(-1)
-            q2_next_all = target_agent(s_a_1, which="q2").view(-1)
-            qmin_next_all = torch.min(q1_next_all, q2_next_all).view(-1)
+            qmin_next_all = target_agent(s_a_1, which="q_min").view(-1)  # single call, no q1/q2 copies kept
 
         # next-state policy logits on all next candidates (online actor); it's grad isn't necessary
         with torch.no_grad():
+            agent.eval()  # no dropout in bootstrap targets
             pi_next_logits_all = agent(s_a_1, which="pi").view(-1)
+            agent.train()
 
-        # ----------------  per-machine aggregation (also handles batch machines) -----------
+        # ----------------  per-resource aggregation (also handles batch resources) -----------
         q1_list, q2_list, qmin_list, t_list = [], [], [], []
         start0 = 0
         start1 = 0
@@ -256,7 +257,7 @@ class Algorithm:
             end0 = start0 + sz0
             end1 = start1 + sz1
 
-            # mean Q over for the case it's a batch machine
+            # mean Q over for the case it's a batch resource
             q1_list.append(q1_taken[start0:end0].mean())
             q2_list.append(q2_taken[start0:end0].mean())
             qmin_list.append(torch.min(q1_taken[start0:end0], q2_taken[start0:end0]).mean())
@@ -277,6 +278,8 @@ class Algorithm:
         q2_value = torch.stack(q2_list).unsqueeze(1).to(device)
         qmin_value = torch.stack(qmin_list).unsqueeze(1).to(device)
         t_value = torch.stack(t_list).unsqueeze(1).to(device)
+        del q1_list, q2_list, qmin_list, t_list
+        del pi_next_logits_all, qmin_next_all
 
         # reward contribution
         td1_r_g = q1_value - r_event - gammas * t_value
@@ -291,20 +294,21 @@ class Algorithm:
             """
             TD error of nested events with different group sizes
             -
-            Note on the special loss calculation:.mean().pow(2) rather than typical .pow(2).mean(): we take the mean over the group slice first and then square, rather than the more typical approach of squaring individual TD errors and then averaging. This is because in our systen-level calculation, rewards of all nested events are averaged together to form the systen-level reward, and accordingly we want to compute the TD error on that average reward rather than on individual event rewards. This way, the loss reflects the error in predicting the average return for the entire group of nested events, which is more aligned with our overall objective.
+            Note on the special loss calculation:.mean().pow(2) rather than typical .pow(2).mean(): we take the mean over the group slice first and then square, rather than the more typical approach of squaring individual TD errors and then averaging. This is because in our system-level calculation, rewards of all nested events are averaged together to form the system-level reward, and accordingly we want to compute the TD error on that average reward rather than on individual event rewards. This way, the loss reflects the error in predicting the average return for the entire group of nested events, which is more aligned with our overall objective.
             Doesn't impact gs=1 -> .pow(2).mean()
             Equal to having: Assuming event q_value = r_group_contribution + r_event + gammas * t_value
             """
             shared_r_group = r_group[sl].mean()
 
-            td1 = td1_r_g[sl].mean() - shared_r_group
-            td2 = td2_r_g[sl].mean() - shared_r_group
+            td1 = group_mean(td1_r_g, sl, agg_weights) - shared_r_group
+            td2 = group_mean(td2_r_g, sl, agg_weights) - shared_r_group
 
             td_g = 0.5 * (td1.pow(2) + td2.pow(2))
             td_list.append(td_g)
 
-            q_s.append(qmin_value[sl])
-            t_s.append((rewards + gammas * t_value)[sl])
+            # .detach() immediately – used only for MAPE, not for any backward pass
+            q_s.append(qmin_value[sl].detach())
+            t_s.append((rewards + gammas * t_value)[sl].detach())
             cursor += gs
 
         critic_loss = torch.stack(td_list).mean()
@@ -315,7 +319,16 @@ class Algorithm:
         torch.nn.utils.clip_grad_norm_(list(agent.q_net1.parameters()) + list(agent.q_net2.parameters()), args.grad_clip_maxnorm)
         self.critic_optimizer.step()
 
-        #------------- critic update -------------------
+        # free critic intermediates after backward + step
+        del q1_taken, q2_taken, td1_r_g, td2_r_g, td_list, q1_value, q2_value, qmin_value, t_value
+
+        # move MAPE stats to CPU immediately and free GPU tensors
+        q_s_cpu = torch.cat(q_s, dim=0).cpu().view(-1)
+        del q_s
+        t_s_cpu = torch.cat(t_s, dim=0).cpu().view(-1)
+        del t_s
+
+        # ------------- soft target update -------------------
         soft_update(self.agent, self.target_agent, self.target_tau)
 
         # =========================
@@ -323,12 +336,14 @@ class Algorithm:
         # =========================
 
         # -------- current logits --------
-        pi_curr_logits = agent(s_a_0_all, which="pi").view(-1)
-
+        # no-grad Q first, so it does not coexist with the policy graph peak
+        agent.eval()  # actor, its entropy (alpha) and its Q use the executed (dropout-free) functions
         with torch.no_grad():
-            q1_all = agent(s_a_0_all, which="q1").view(-1)
-            q2_all = agent(s_a_0_all, which="q2").view(-1)
-            qmin_all = torch.min(q1_all, q2_all).view(-1)
+            qmin_all = agent(s_a_0_all, which="q_min").view(-1)
+
+        pi_curr_logits = agent(s_a_0_all, which="pi").view(-1)
+        agent.train()
+
 
         # -------- actor and alpha terms --------
         start = 0
@@ -350,10 +365,13 @@ class Algorithm:
             entropy = - (probs * log_probs).sum()
 
             event_actor_losses.append(actor_loss_i)
-            event_entropies.append(entropy.detach())
+            event_entropies.append(entropy.detach())  # stats-only, already detached
 
             start = end
             start_a = end_a
+
+        # free the no_grad actor-side Q tensors – not needed beyond here
+        del qmin_all
 
         # -------- actor / alpha group aggregation --------
         actor_loss_list = []
@@ -375,37 +393,43 @@ class Algorithm:
 
                 log_pi_g = - torch.stack(event_entropies[sl]) # negative as entropy is it's negative
                 alpha_loss_sl = - (self.log_alpha * (log_pi_g + target_entropy_g).detach()) # self.log_alpha surrogate for stable grad instead of log_alpha.exp() = alpha
-                alpha_loss_list.append(alpha_loss_sl.mean())
+                dm = torch.tensor([float(int(s0_sizes[i]) < int(s0_all_sizes[i])) for i in range(cursor, cursor + gs)], device=device, dtype=alpha_loss_sl.dtype)  # forced picks excluded from alpha
+                alpha_loss_list.append((alpha_loss_sl * dm).sum() / dm.sum().clamp(min=1.0))
 
             cursor += gs
 
+        del event_actor_losses, event_entropies
+
         actor_loss = torch.stack(actor_loss_list).mean()
-        entropy_mean = torch.stack(ent_list).mean()
+        entropy_mean = torch.stack(ent_list).mean().cpu()
+        del actor_loss_list, ent_list
 
         self.actor_optimizer.zero_grad(set_to_none=True)
         actor_loss.backward()
         torch.nn.utils.clip_grad_norm_(agent.policy_net.parameters(), args.grad_clip_maxnorm)
         self.actor_optimizer.step()
 
+        del pi_curr_logits  # free actor graph after step
+
         if self.auto_alpha:
 
             alpha_loss = torch.stack(alpha_loss_list).mean()
+            del alpha_loss_list
             
-            self.alpha_optimizer.zero_grad(set_to_none=True)
-            alpha_loss.backward()
-            self.alpha_optimizer.step()
+            if any(int(_a) < int(_b) for _a, _b in zip(s0_sizes, s0_all_sizes)):  # no real decision in the batch: skip (Adam momentum would still move alpha)
+                self.alpha_optimizer.zero_grad(set_to_none=True)
+                alpha_loss.backward()
+                self.alpha_optimizer.step()
             alpha_loss_item = float(alpha_loss.detach().cpu().item())
         
             alpha_t = float(self.log_alpha.exp().detach().cpu().item())
             self.alpha = alpha_t
         
         else:
-        
+            del alpha_loss_list
             alpha_loss_item = 0.0
 
-        q_s = torch.cat(q_s, dim=0).detach().cpu().view(-1)
-        t_s = torch.cat(t_s, dim=0).detach().cpu().view(-1)
-        mape = mean_absolute_percentage_error(q_s.numpy(), t_s.numpy())
+        mape = mean_absolute_percentage_error(q_s_cpu.numpy(), t_s_cpu.numpy())
 
         total_loss = critic_loss + actor_loss
         if self.auto_alpha:
@@ -413,14 +437,14 @@ class Algorithm:
 
         return {
             "loss": float(total_loss.detach().cpu().item()),
-            "q_value": float(q_s.mean().item()),
-            "target_value": float(t_s.mean().item()),
+            "q_value": float(q_s_cpu.mean().item()),
+            "target_value": float(t_s_cpu.mean().item()),
             "mape": mape,
             "loss_td": float(loss_td.detach().cpu().item()),
             "loss_actor": float(actor_loss.detach().cpu().item()),
             "loss_alpha": alpha_loss_item,
             "alpha": float(self.alpha),
-            "entropy": float(entropy_mean.detach().cpu().item()),
+            "entropy": float(entropy_mean.item()),
         }
 
 

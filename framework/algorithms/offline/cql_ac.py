@@ -25,7 +25,7 @@ class Algorithm:
     CQL + discrete SAC (candidate-set / slate-style discrete actions),
     written to follow the exact structure of the provided CQL-Q code:
       - data unpacking
-      - per-machine aggregation (handles batch machines)
+      - per-resource aggregation (handles batch resources)
       - per-group aggregation via group_sizes
       - CQL penalty helper (logsumexp over all candidates per event)
       - by default this is c multiplier of entropy is 1 and therefore maximum entropy case
@@ -205,7 +205,7 @@ class Algorithm:
             end_taken = start_taken + int(taken_sz)
 
             lse = torch.logsumexp(q_all[start_all:end_all] / temp, dim=0) * temp
-            # max() for batch-machines (multiple taken actions)
+            # max() for batch resources (multiple taken actions)
             penalties.append(lse - q_taken[start_taken:end_taken].max())
 
             start_all = end_all
@@ -252,8 +252,8 @@ class Algorithm:
 
         agent.train()
 
-        rewards = rewards.view(-1).to(device)
-        gammas = gammas.view(-1).to(device)
+        rewards = rewards.view(-1, 1).to(device)  # column [N,1]: [N] would broadcast against t_value [N,1] into an [N,N] target
+        gammas = gammas.view(-1, 1).to(device)
 
         # =========================
         # 1) Critic update (SAC + CQL)
@@ -282,7 +282,7 @@ class Algorithm:
         # (This is what BY571’s discrete SAC does in the fixed-action setting; here it's per-slice.)
         pi_next_logits_all = agent(s_a_1, which="pi").view(-1)
 
-        # -------- per-machine aggregation (handles batch machines) --------
+        # -------- per-resource aggregation (handles batch resources) --------
         q1_list, q2_list, qmin_list, t_list = [], [], [], []
         start0 = 0
         start1 = 0
@@ -297,7 +297,7 @@ class Algorithm:
             end0 = start0 + sz0
             end1 = start1 + sz1
 
-            # mean Q over dataset actions for batch machines
+            # mean Q over dataset actions for batch resources
             q1_list.append(q1_taken[start0:end0].mean())
             q2_list.append(q2_taken[start0:end0].mean())
             qmin_list.append(torch.min(q1_taken[start0:end0], q2_taken[start0:end0]).mean())
@@ -310,7 +310,7 @@ class Algorithm:
             q_slice = qmin_next_all[start1:end1].view(-1)
             soft_q = q_slice - alpha_t * log_probs
 
-            # batch-machine selection logic
+            # batch-resource selection logic
             batchable, k = sa_batchable(s_a_0[start0:end0])
             if batchable:
                 if sz1 > k:
@@ -413,7 +413,7 @@ class Algorithm:
                     idx = probs.topk(k=k).indices
                 else:
                     idx = torch.arange(all_sz, device=device)
-                # deterministic top-k proxy for batch machines
+                # deterministic top-k proxy for batch resources
                 actor_losses.append((alpha_t * log_probs[idx] - q_slice[idx]).mean())
                 log_action_pis.append(log_probs[idx].mean())
             else:

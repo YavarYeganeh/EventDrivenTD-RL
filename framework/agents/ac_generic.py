@@ -7,6 +7,7 @@ from typing import Union
 
 from framework.encoder import constraint_id, d_s_a, d_s
 from framework.agent import load_chpt_mixed
+from framework.policy_likelihood import ordered_pick_conditionals
 
 Number = Union[int, float]
 
@@ -21,7 +22,7 @@ class AC_Agent(nn.Module):
     action selection:
       - can select by policy logits (use_policy=True) or by min(Q1,Q2) 
       - supports explore_mode (softmax temp sampling)
-      - supports constraint hard inductive bias 
+      - supports time-window constraint hard inductive bias 
 
     notes:
       - target network is typically created/managed in the algorithm wrapper (like in PPO/SAC/CQL).
@@ -37,7 +38,7 @@ class AC_Agent(nn.Module):
         precision=torch.float32,
         checkpoint_path=None,
         device="cpu",
-        constraint_regularization=True,
+        use_constraint_bias=True,
         explore_mode=False,
         build_value=False,
         *args,
@@ -48,7 +49,7 @@ class AC_Agent(nn.Module):
         self.agent_name = agent_name
         self.precision = precision
         self.device = device
-        self.constraint_regularization = constraint_regularization
+        self.use_constraint_bias = bool(use_constraint_bias) and constraint_id >= 0  # disabled when the system declares no constraint feature
 
         # dims
         self.input_dim = input_dim
@@ -172,6 +173,7 @@ class AC_Agent(nn.Module):
         T = self.explore_value if self.explore_mode else 1.0
         T = max(float(T), 1e-6)
 
+        scores = scores.to(torch.float64)  # preserve tiny masses before softmax and conditional normalization
         logits = (scores - scores.max()) / T
         raw_probs = torch.softmax(logits, dim=0)
 
@@ -189,7 +191,7 @@ class AC_Agent(nn.Module):
                 if batch_max is None:
                     raise ValueError("batch_max must be specified when batch=True.")
                 idx = torch.multinomial(probs, batch_max, replacement=False)
-                return idx.tolist(), s_a[idx].view(-1, d), probs[idx.tolist()]
+                return idx.tolist(), s_a[idx].view(-1, d), ordered_pick_conditionals(probs, idx)
             else:
                 idx = torch.multinomial(probs, 1)
                 return idx.item(), s_a[idx].view(-1, d), probs[idx.item()]
@@ -226,7 +228,7 @@ class AC_Agent(nn.Module):
 
         raw_probs = F.softmax(scores, dim=0)
 
-        if self.constraint_regularization:
+        if self.use_constraint_bias:
             # same comment as in select(): enable if constraint_id exists
             probs = raw_probs
         else:
@@ -245,8 +247,8 @@ class AC_Agent(nn.Module):
     # ---- constraint helpers  ----
     def constraint_regularization(self, raw_probs, s_a):
         
-        # constraints (constraint hard bias) 
-        if self.constraint_regularization:
+        # constraints (time-window constraint hard bias) 
+        if self.use_constraint_bias:
 
             constraint = s_a[:, constraint_id]
 
@@ -282,22 +284,21 @@ class AC_Agent(nn.Module):
 
     def select_from_logit(self, logits, batch=False, batch_max=None):
         """
-        Selects actions based on logits and does not apply constraint regularization.
+        Selects actions based on logits and does not apply time-window constraint regularization.
         logits: shape [n, 1] or [n]
         """
         n = logits.shape[0]
+        probs = F.softmax(logits.reshape(-1).to(torch.float64), dim=0)
 
         if batch and (batch_max is not None) and n <= batch_max:
             idx = torch.arange(n, device=logits.device)
             return idx.tolist(), logits, probs[idx.tolist()]
 
-        probs = F.softmax(logits.squeeze(), dim=0)
-
         if batch:
             if batch_max is None:
                 raise ValueError("batch_max must be specified when batch=True.")
             idx = torch.multinomial(probs, batch_max, replacement=False)
-            return idx.tolist(), logits[idx].view(-1, 1), probs[idx.tolist()]
+            return idx.tolist(), logits[idx].view(-1, 1), ordered_pick_conditionals(probs, idx)
         else:
             idx = torch.multinomial(probs, 1)
             return idx.item(), logits[idx].view(-1, 1), probs[idx.tolist()]

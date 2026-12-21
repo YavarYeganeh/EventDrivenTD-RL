@@ -1,18 +1,27 @@
 
-import os, gzip, pickle
-from networkx import constraint
+"""
+Offline training from a dataset collected with ``collect_offline.py`` (no simulator during training).
+
+    python train_offline.py --system examples.synthetic_fab --system_args "--preset small" \
+        --algorithm cql_q --data_path ./data/offline/fab_small --num_iterations 20000
+"""
+
+import os, gzip, json, pickle, shlex
+os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")  # required by torch.use_deterministic_algorithms on CUDA
 import torch
 import argparse
 from datetime import datetime
 import importlib
 
-from framework.reward import Aggregator, _load_norm_params
-from framework.preprocessing.meta_generator import generate_metadata
-from framework.utils import set_seed, enc_normalization_tensor
-
 
 """ Settings """
 parser = argparse.ArgumentParser()
+
+# system settings (must match the dataset)
+parser.add_argument('--system', type=str, default=None, help="System adapter module (default: read from <data_path>/dataset.json)")
+parser.add_argument('--system_args', type=str, default=None, help="System adapter arguments (default: read from dataset.json)")
+parser.add_argument('--reward_norm', type=str, default='', help="Reward normalization JSON (default: the file declared by the system, if any)")
+parser.add_argument('--results_root', type=str, default='./results/offline_training/')
 
 # training settings
 parser.add_argument('--algorithm', type=str, default='dql', help="Offline RL algorithm to use, e.g., dql, iql, iql_twin_q, iql_polyak, cql_ac, cql_q")
@@ -26,11 +35,10 @@ parser.add_argument('--dropout', type=float, default=0.1)
 parser.add_argument('--grad_clip_maxnorm', type=float, default=5.0)
 parser.add_argument('--save_interval', type=int, default=1_000)
 parser.add_argument('--valid_interval', type=int, default=1000)
-parser.add_argument('--device', type=str, default='cuda')
+parser.add_argument('--device', type=str, default=None, help="cuda, cuda:1, cpu (default: cuda if available)")
 parser.add_argument('--dtype', type=str, default='float32') # better memory management
-parser.add_argument('--enc_normalization', action='store_true', help="To the normalization of the encoder features (i.e., processing time) as by default it will be first log1p transformed then normalized to z(0,1))")
-parser.add_argument('--data_path', type=str, default=None)
-parser.add_argument('--meta_data_path', type=str, default=None)
+parser.add_argument('--data_path', type=str, default='./data/offline/default')
+parser.add_argument('--meta_data_path', type=str, default=None, help="Default: <data_path>/metadata.pkl.gz")
 
 # sampler
 parser.add_argument('--td_agg', type=str, default='event', choices=['event', 'action', 'stack'])
@@ -39,7 +47,7 @@ parser.add_argument('--resample', type=int, default=20,
 parser.add_argument('--avg_reward', action='store_true', help= "Inside of td taking average only for action agg method.")
 
 # reward aggregation parameters
-parser.add_argument('--no_constraint_term', action='store_true', help="To remove the constraint term in reward aggregation.")
+parser.add_argument('--no_constraint_term', action='store_true', help="To remove the time-window constraint term in reward aggregation (not used offline).")
 parser.add_argument('--r_alpha', type=float, default=1)
 parser.add_argument('--r_beta', type=float, default=1)
 parser.add_argument('--r_zeta', type=float, default=0)
@@ -88,10 +96,33 @@ parser.add_argument('--alpha_init', type=float, default=0.1,
 
 args = parser.parse_args()
 
-constraint_term = not args.no_constraint_term
-print(f"Using constraint term: {constraint_term} in reward aggregation!")
 
-device   = torch.device(args.device)   # or torch.device("cpu")
+""" System: publish its encoding sizes before the RL core is imported """
+
+dataset_info = {}
+info_path = os.path.join(args.data_path, "dataset.json")
+if os.path.isfile(info_path):
+    with open(info_path) as f:
+        dataset_info = json.load(f)
+args.system = args.system or dataset_info.get("system", "examples.synthetic_fab")
+args.system_args = args.system_args if args.system_args is not None else dataset_info.get("system_args", "")
+
+from framework.system_spec import configure
+
+system_spec = configure(args.system, shlex.split(args.system_args))
+if dataset_info.get("spec") and (dataset_info["spec"]["state_action_dim"], dataset_info["spec"]["state_dim"]) != (system_spec["state_action_dim"], system_spec["state_dim"]):
+    raise ValueError(f"Dataset was collected with spec {dataset_info['spec']}, system gives {system_spec}.")
+if args.reward_norm:
+    os.environ["EDRL_REWARD_NORM"] = os.path.abspath(args.reward_norm)
+print(f"System: {system_spec.get('name', args.system)} | spec: {system_spec}")
+
+from framework.reward import Aggregator
+from framework.utils import set_seed
+
+constraint_term = not args.no_constraint_term
+
+device   = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
+print(f"Training device: {device}")
 
 # fp32 is faster / safer than fp64 (but less accurate)
 if args.dtype == "float64":
@@ -104,7 +135,7 @@ else:
     dtype = torch.float32
 
 data_path            = args.data_path
-meta_data_path       = args.meta_data_path
+meta_data_path       = args.meta_data_path or os.path.join(data_path, "metadata.pkl.gz")
 
 
 """ Results Directory """
@@ -127,10 +158,11 @@ values = [
 ]
 suffix = '_'.join(map(str, values))
 suffix = suffix.replace('.', '-')
-results_dir = os.path.join('./results/offline_training/',timestamp, suffix)
+results_dir = os.path.abspath(os.path.join(args.results_root, timestamp, suffix))
 checkpoint_dir = os.path.join(results_dir, "checkpoints/")
 
 os.makedirs(checkpoint_dir, exist_ok=True)
+with open(os.path.join(results_dir, "args.json"), "w") as f: json.dump({**vars(args), "system_spec": system_spec}, f, indent=1)
 
 
 """ CSV for recording training statistics (e.g., loss, rewards)"""
@@ -169,14 +201,17 @@ set_seed(args.seed)
 
 
 """ Loading Metadata """
-if meta_data_path is not None:
-     with gzip.open(meta_data_path, "rb") as f:
-        meta_data = pickle.load(f)
-else:
-    meta_data = generate_metadata(data_path, save=True, output_path=os.path.join(data_path,"metadata.pkl.gz"))
+if not os.path.isfile(meta_data_path):
+    raise FileNotFoundError(f"{meta_data_path} not found. Collect a dataset first with collect_offline.py.")
+with gzip.open(meta_data_path, "rb") as f:
+    meta_data = pickle.load(f)
 
-# full_experiences = load_data(data_path, meta_data) # lazy loading (memory mapping)
+meta_data        = {s: m for s, m in meta_data.items() if len(m) > 0}
 len_exps         = {s: len(meta_data[s]) for s in meta_data}
+if args.num_sampled_seeds > len(len_exps):
+    print(f"Warning: --num_sampled_seeds {args.num_sampled_seeds} > {len(len_exps)} scenarios in the dataset; using {len(len_exps)}.")
+    args.num_sampled_seeds = len(len_exps)
+print(f"Dataset: {len(len_exps)} scenarios, {sum(len_exps.values())} experiences")
 
 
 """ Algorithm Instantiation (includes agent, optimizers, and trainer) """
@@ -197,13 +232,7 @@ agg = Aggregator(
 
 
 """ Preprocessing """
-if args.enc_normalization:
-    pt_params = _load_norm_params(enc_params_only=True) 
-    pt_normalizer = _load_norm_params()["process_time_enc"]
-    print("Preprocessing s_a data need preprocessing (pt) -> enc_normalization was True!")
-else:
-    print("Preprocessing: s_a data do not need preprocessing (pt) -> enc_normalization was False!")
-print("Warning: It's important to have the encodings similar preprocessing during the training and evaluation.")
+print("Note: the system encoder already scales the features; online and offline data share the same encoding.")
 
 
 
@@ -222,14 +251,9 @@ for it in range(1, args.num_iterations + 1):
                 meta_data, agg, len_exps=len_exps, num_sampled_seeds=args.num_sampled_seeds, gamma=args.gamma, resample=args.resample, avg_reward=args.avg_reward,add_s_a_0_all=True) 
 
         # ---- preprocessing (single .to call avoids extra GPU copy) ----------
-        if args.enc_normalization:
-            s_a_0_all = enc_normalization_tensor(s_a_0_all, pt_normalizer).to(device=device, dtype=dtype, non_blocking=True)
-            s_a_0 = enc_normalization_tensor(s_a_0, pt_normalizer).to(device=device, dtype=dtype, non_blocking=True)
-            s_a_1 = enc_normalization_tensor(s_a_1, pt_normalizer).to(device=device, dtype=dtype, non_blocking=True)
-        else:
-            s_a_0_all = s_a_0_all.to(device=device, dtype=dtype, non_blocking=True)
-            s_a_0 = s_a_0.to(device=device, dtype=dtype, non_blocking=True)
-            s_a_1 = s_a_1.to(device=device, dtype=dtype, non_blocking=True)
+        s_a_0_all = s_a_0_all.to(device=device, dtype=dtype, non_blocking=True)
+        s_a_0 = s_a_0.to(device=device, dtype=dtype, non_blocking=True)
+        s_a_1 = s_a_1.to(device=device, dtype=dtype, non_blocking=True)
         rewards = rewards.to(device=device, dtype=dtype, non_blocking=True)
         gammas = gammas.to(device=device, dtype=dtype, non_blocking=True)
 
@@ -245,12 +269,8 @@ for it in range(1, args.num_iterations + 1):
                 meta_data, agg, len_exps=len_exps, num_sampled_seeds=args.num_sampled_seeds, gamma=args.gamma, resample=args.resample, avg_reward=args.avg_reward,add_s_a_0_all=False) 
 
         # ---- preprocessing (single .to call avoids extra GPU copy) ----------
-        if args.enc_normalization:
-            s_a_0 = enc_normalization_tensor(s_a_0, pt_normalizer).to(device=device, dtype=dtype, non_blocking=True)
-            s_a_1 = enc_normalization_tensor(s_a_1, pt_normalizer).to(device=device, dtype=dtype, non_blocking=True)
-        else:
-            s_a_0 = s_a_0.to(device=device, dtype=dtype, non_blocking=True)
-            s_a_1 = s_a_1.to(device=device, dtype=dtype, non_blocking=True)
+        s_a_0 = s_a_0.to(device=device, dtype=dtype, non_blocking=True)
+        s_a_1 = s_a_1.to(device=device, dtype=dtype, non_blocking=True)
         rewards = rewards.to(device=device, dtype=dtype, non_blocking=True)
         gammas = gammas.to(device=device, dtype=dtype, non_blocking=True)
 
@@ -268,6 +288,7 @@ for it in range(1, args.num_iterations + 1):
         elapsed_time = (datetime.now() - start_time).total_seconds() / 60  # in minutes
         # could also be with agent.save()
         torch.save({
+            "algorithm": args.algorithm,
             "iteration": it,
             "model_state_dict": algorithm.agent.state_dict(),
             "optimizer_state_dict": algorithm.optimizer.state_dict() if hasattr(algorithm, 'optimizer') else None,

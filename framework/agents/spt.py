@@ -5,12 +5,12 @@ from framework.encoder import constraint_id, pt_id
 
 class SPT_Agent(nn.Module):
 
-    def __init__(self, constraint_regularization=True, *args, **kwargs):
+    def __init__(self, use_constraint_bias=True, *args, **kwargs):
     
         super().__init__()
-        self.constraint_regularization = constraint_regularization
+        self.use_constraint_bias = bool(use_constraint_bias) and constraint_id >= 0  # disabled when the system declares no constraint feature
 
-        print(f"SPT (can be stochastic in practice) Agent is Selected -- With implemented constraint constraint = {self.constraint_regularization}!")
+        print(f"SPT (can be stochastic in practice) Agent is Selected -- With implemented time-window constraint = {self.use_constraint_bias}!")
 
 
     def spt(self, x):
@@ -34,8 +34,8 @@ class SPT_Agent(nn.Module):
             return idx.tolist(), s_a, raw_probs[idx.tolist()]
 
         # constraints
-        # apply a hard inductive bias to the probabilities for constraint (this implementation is only selecting actions and non differentiable)
-        if self.constraint_regularization:
+        # apply a hard inductive bias to the probabilities for time-window constraint (this implementation is only selecting actions and non differentiable)
+        if self.use_constraint_bias:
 
             constraint = s_a[:, constraint_id]
 
@@ -64,7 +64,7 @@ class SPT_Agent(nn.Module):
     def _regulate_constraint_strict(self, constraint):
         
         mask = (constraint >= 1.0).float()
-        regulated_probs = mask / (mask.sum())  # re-normalize in case multiple fully constraintoded actions
+        regulated_probs = mask / (mask.sum())  # re-normalize in case multiple fully constraint-violating actions
         # print(f"Regulated probabilities (strict): {regulated_probs}")
         return regulated_probs
 
@@ -72,7 +72,7 @@ class SPT_Agent(nn.Module):
 
         # push (boost) if constraint >= 2/3
         push = 1.0 + (constraint >= 2/3).float()
-        new_probs = probs + push # ensure at least half chance for partially constraintoded actions (0.5 probability for single partially constraintoded action)
+        new_probs = probs + push # ensure at least half chance for partially constraint-violating actions (0.5 probability for single partially constraint-violating action)
         regulated_probs = new_probs / new_probs.sum()  # re-normalize in case multiple entries are 1
         # print(f"Regulated probabilities (push): {regulated_probs}")
         return regulated_probs

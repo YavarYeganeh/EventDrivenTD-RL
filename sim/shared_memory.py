@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from multiprocessing import shared_memory
+from multiprocessing import resource_tracker, shared_memory
 from typing import Optional
 
 import numpy as np
@@ -17,6 +17,18 @@ GENERIC_EXPERIENCE_DTYPE = np.dtype([
     ("active", np.bool_),
     ("completed", np.bool_),
 ])
+
+
+def _attach(name: str, owner: bool, nbytes: int) -> shared_memory.SharedMemory:
+    shm = shared_memory.SharedMemory(name=name, create=owner, size=nbytes if owner else 0)
+    if not owner:
+        # Python < 3.13 registers attached segments with the resource tracker, which would delete them when this
+        # (worker) process exits while the owner still uses them.
+        try:
+            resource_tracker.unregister(shm._name, "shared_memory")  # type: ignore[attr-defined]
+        except Exception:
+            pass
+    return shm
 
 
 class SharedMemoryControlChannel:
@@ -41,11 +53,7 @@ class SharedMemoryControlChannel:
 
         nbytes = int(np.prod(shape)) * dtype.itemsize
 
-        self.shm = shared_memory.SharedMemory(
-            name=name,
-            create=owner,
-            size=nbytes if owner else 0,
-        )
+        self.shm = _attach(name, owner, nbytes)
         self.array = np.ndarray(shape, dtype=dtype, buffer=self.shm.buf)
 
         if owner:
@@ -92,11 +100,7 @@ class SharedMemoryExperienceStore:
 
         nbytes = int(np.prod(shape)) * dtype.itemsize
 
-        self.shm = shared_memory.SharedMemory(
-            name=name,
-            create=owner,
-            size=nbytes if owner else 0,
-        )
+        self.shm = _attach(name, owner, nbytes)
         self.array = np.ndarray(shape, dtype=dtype, buffer=self.shm.buf)
 
     def _completion_field(self) -> str:

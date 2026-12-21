@@ -21,7 +21,7 @@ class CQL_Agent(nn.Module):
     action selection:
       - can select by policy logits (use_policy=True) or by min(Q1,Q2) (use_policy=False)
       - supports explore_mode (softmax temp sampling)
-      - supports constraint hard inductive bias 
+      - supports time-window constraint hard inductive bias 
 
     notes:
       - target network is typically created/managed in the algorithm wrapper (like in SAC/CQL).
@@ -36,7 +36,7 @@ class CQL_Agent(nn.Module):
         precision=torch.float32,
         checkpoint_path=None,
         device="cpu",
-        constraint_regularization=True,
+        use_constraint_bias=True,
         explore_mode=False,
         build_policy=True,  
         *args,
@@ -46,7 +46,7 @@ class CQL_Agent(nn.Module):
 
         self.precision = precision
         self.device = device
-        self.constraint_regularization = constraint_regularization
+        self.use_constraint_bias = bool(use_constraint_bias) and constraint_id >= 0  # disabled when the system declares no constraint feature
 
         # dims
         self.input_dim = input_dim
@@ -175,8 +175,8 @@ class CQL_Agent(nn.Module):
             idx = torch.arange(n, device=s_a.device)
             return idx.tolist(), s_a, raw_probs[idx.tolist()]
 
-        # constraints (constraint hard bias) 
-        if self.constraint_regularization:
+        # constraints (time-window constraint hard bias) 
+        if self.use_constraint_bias:
 
             constraint = s_a[:, constraint_id]
 
@@ -237,7 +237,7 @@ class CQL_Agent(nn.Module):
 
         raw_probs = F.softmax(scores, dim=0)
 
-        if self.constraint_regularization:
+        if self.use_constraint_bias:
             # same comment as in select(): enable if constraint_id exists
             probs = raw_probs
         else:
@@ -253,7 +253,7 @@ class CQL_Agent(nn.Module):
             return idx.item(), s_a[idx].view(-1, d)
 
 
-    # ---- constraint helpers  ----
+    # ---- time-window constraint helpers  ----
     def _regulate_constraint_strict(self, constraint):
         mask = (constraint >= 1.0).float()
         regulated_probs = mask / (mask.sum() + 1e-12)
@@ -269,7 +269,7 @@ class CQL_Agent(nn.Module):
 
     def select_from_logit(self, logits, batch=False, batch_max=None):
         """
-        Selects actions based on logits and does not apply constraint regularization.
+        Selects actions based on logits and does not apply time-window constraint regularization.
         logits: shape [n, 1] or [n]
         """
         n = logits.shape[0]

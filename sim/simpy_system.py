@@ -10,7 +10,6 @@ except ModuleNotFoundError:  # lets the placeholder run even before installing e
 
 from sim.config import SimulationConfig
 from sim.interfaces import ControlChannel, ExperienceStore
-from sim.runtime import set_env
 
 
 class SimpleClockEnvironment:
@@ -45,8 +44,6 @@ class SimPyEventDrivenSystem:
                 self.env = SimpleClockEnvironment()
             else:
                 self.env = simpy.Environment()
-
-        set_env(self.env)
 
     def now(self) -> float:
         return float(self.env.now)
